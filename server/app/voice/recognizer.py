@@ -29,6 +29,10 @@ CONFIDENCE = {-1: 0.2, 0: 0.6, 1: 0.9}
 MIC_ENV = "VOICE_MIC"
 # Microsoft Speech Object Library 5.4 (sapi.dll), by type-library id so no path is needed.
 SAPI_TYPELIB = ("{C866CA3A-32F7-11D2-9602-00C04F8EE628}", 5, 4)
+# Silence (ms) that ends a dictated sentence; Windows' default is 500. Commands use ResponseSpeed (150).
+DICTATION_END_MS = 300
+# How often the recogniser thread hands over SAPI's events (s): small, so results arrive at once.
+PUMP_EVERY_S = 0.01
 
 
 class Heard(NamedTuple):
@@ -76,6 +80,9 @@ class Recognizer:
         self._phrases_dirty = threading.Event()
         self._typing_dirty = threading.Event()
         self.microphone = ""
+        # Optional: called with the words heard so far while a sentence is still being spoken
+        # (SAPI hypotheses), for the live "Dictating: ..." preview. Never logged.
+        self.on_partial: Callable[[str], None] | None = None
 
     @property
     def running(self) -> bool:
@@ -131,6 +138,10 @@ class Recognizer:
                 index = choose_microphone(names, os.environ.get(MIC_ENV))
                 recognizer.AudioInput = inputs.Item(index)
                 self.microphone = names[index]
+            try:  # end dictated sentences sooner (lower speech-to-text delay)
+                recognizer.SetPropertyNumber("ComplexResponseSpeed", DICTATION_END_MS)
+            except Exception:  # noqa: BLE001 - an older recogniser: keep its default
+                logger.info("Recogniser kept its own end-of-speech timing")
             context = recognizer.CreateRecoContext()
             commands = context.CreateGrammar(CMD_GRAMMAR)
             dictation = context.CreateGrammar(DICTATION_GRAMMAR)
@@ -149,6 +160,9 @@ class Recognizer:
                 def _ISpeechRecoContextEvents_FalseRecognition(self, _stream, _position, _result):
                     outer._on_heard(Heard("", 0.0, False))
 
+                def _ISpeechRecoContextEvents_Hypothesis(self, _stream, _position, result):
+                    outer._partial(result)
+
             speech_lib = cc.GetModule(SAPI_TYPELIB)  # typed SAPI interfaces (cached by comtypes)
             connection = cc.GetEvents(context, Sink(), interface=speech_lib._ISpeechRecoContextEvents)
             logger.info("Voice recogniser listening on %s", self.microphone)
@@ -161,7 +175,7 @@ class Recognizer:
                     self._apply_typing(dictation)  # dictation deaf in tests)
                     self._load_commands(commands)
                 pump_messages()
-                self._stop.wait(0.05)
+                self._stop.wait(PUMP_EVERY_S)
             del connection
             dictation.DictationSetState(SGDSInactive)
             commands.CmdSetRuleState("commands", SGDSInactive)
@@ -193,6 +207,17 @@ class Recognizer:
             rule.InitialState.AddWordTransition(None, phrase, " ", SGLexical, "", 0, None, 1.0)
         grammar.Rules.Commit()
         grammar.CmdSetRuleState("commands", SGDSActive)
+
+    def _partial(self, result) -> None:
+        callback = self.on_partial
+        if callback is None:
+            return
+        try:
+            info = result.PhraseInfo
+            if int(info.GrammarId) == DICTATION_GRAMMAR:  # only dictation is previewed
+                callback(info.GetText(0, -1, True) or "")
+        except Exception:  # noqa: BLE001 - a preview must never stop recognition
+            pass
 
     def _deliver(self, result) -> None:
         try:

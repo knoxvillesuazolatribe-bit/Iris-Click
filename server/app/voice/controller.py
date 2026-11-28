@@ -9,8 +9,11 @@ worker's Tk thread, classifies each phrase (commands.classify) and acts:
   INVALID    nothing happens
 
 Every phrase gets on-screen feedback: green "✔ Valid command: ..." or red
-"✖ Unrecognized / invalid input: ...". Logs record only the kind of input and
-its length, never the words (they can be private).
+"✖ Unrecognized / invalid input: ...". While a sentence is still being spoken in
+voice typing, a grey "🎤 Dictating: ..." preview shows the words heard so far, so
+the user sees their speech straight away. The control bar's Mic button shows the
+state: Mic: off, 🎤 Listening (commands) or 🎤 Dictating (voice typing). Logs
+record only the kind of input and its length, never the words (they can be private).
 """
 
 import logging
@@ -28,7 +31,15 @@ logger = logging.getLogger("irisclick.voice")
 
 # Voice typing switches itself off after this long without speech, so it can never get stuck on.
 TYPING_IDLE_S = 60.0
-MIC_ON = "Microphone on: say “Go to Facebook” or “Start typing”"
+MIC_ON = "🎤 Listening: say “Go to Facebook” or “Start typing”"
+# The live dictation preview is refreshed at most this often (s), always with the latest words.
+PREVIEW_EVERY_S = 0.15
+PREVIEW_CHARS = 80
+NOT_A_COMMAND = "Not a command I know. Say “Go to Facebook” or “Start typing”"
+
+
+class Partial(str):
+    """Words heard so far in a sentence that is still being spoken (not final)."""
 
 
 def open_website(url: str) -> None:
@@ -56,12 +67,14 @@ class VoiceController:
         self.typer = typer or VoiceTyper()
         self._directory = directory
         self._recognizer = recognizer_factory(self._heard, self._error)
+        self._recognizer.on_partial = self._partial
         self._clock = clock
         self._pending: queue.Queue[Heard | str] = queue.Queue()
         self.listening = False
         self.typing = False
         self._last_speech = 0.0
         self._targets: dict = {}
+        self._last_preview = float("-inf")
 
     # ---- called from any thread ---------------------------------------------------------
 
@@ -70,6 +83,9 @@ class VoiceController:
 
     def _error(self, text: str) -> None:
         self._pending.put(text)
+
+    def _partial(self, text: str) -> None:
+        self._pending.put(Partial(text))
 
     # ---- Tk thread ---------------------------------------------------------------------
 
@@ -103,24 +119,48 @@ class VoiceController:
             self._state_changed()
 
     def process_pending(self) -> None:
+        preview: str | None = None
         while True:
             try:
                 item = self._pending.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(item, str):  # recogniser error: say it once and turn the mic off
+            if isinstance(item, Partial):  # keep only the latest words of the sentence
+                preview = str(item)
+            elif isinstance(item, str):  # recogniser error: say it once and turn the mic off
                 self._feedback(f"✖ {item}", False)
                 self.listening = False
                 self._set_typing(False)
                 self._state_changed()
             elif self.listening:
+                preview = None  # the final words replace the preview
                 self.handle(item)
+        if preview and self.listening and self.typing:
+            self._show_preview(preview)
         if self.typing and self._clock() - self._last_speech > TYPING_IDLE_S:
             self._set_typing(False)
             self._feedback("Voice typing off (no speech for a minute)", None)
             self._state_changed()
 
+    def _show_preview(self, text: str) -> None:
+        now = self._clock()
+        if now - self._last_preview < PREVIEW_EVERY_S:
+            return
+        self._last_preview = now
+        self._last_speech = now  # speaking counts as activity: voice typing stays on
+        words = cmd.clean_dictation(text)
+        if len(words) > PREVIEW_CHARS:
+            words = "…" + words[-PREVIEW_CHARS:]
+        if words:
+            self._feedback(f"🎤 Dictating: {words}…", None)
+
     def handle(self, heard: Heard) -> cmd.Classified:
+        if not (heard.text or "").strip() and not heard.from_commands and not self.typing:
+            # Speech that matched no command ("Go to Netflix"): Windows reports it with no words.
+            result = cmd.Classified(cmd.INVALID, reason=NOT_A_COMMAND)
+            logger.info("Voice input: invalid (no command matched)")
+            self._feedback(f"✖ Unrecognized / invalid input: {result.reason}", False)
+            return result
         result = cmd.classify(heard.text, heard.confidence, self.typing, frozenset(self._targets))
         logger.info("Voice input: %s (%s, %d chars)", result.kind, result.action or "-", len(heard.text or ""))
         if result.kind != cmd.INVALID:

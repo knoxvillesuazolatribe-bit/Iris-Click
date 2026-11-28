@@ -105,10 +105,13 @@ class Settings(BaseSettings):
     # core/gaze/edge_reach.py). Default only: the control bar's choice is saved
     # in device_settings_path and wins.
     edge_sensitivity: Literal["off", "low", "medium", "high"] = "medium"
-    # Look at the top/bottom band for dwell_ms to scroll (app/workers/edge_scroll.py).
-    # Separate from edge_sensitivity above, which only affects left/right reach.
+    # Look at the top/bottom band to scroll (app/workers/edge_scroll.py): it starts after
+    # edge_scroll_dwell_ms (its own short wait, not the click dwell) and goes faster the
+    # closer the gaze is to the screen's edge. Separate from edge_sensitivity above,
+    # which only affects left/right reach.
     edge_scroll_enabled: bool = True
-    edge_scroll_band: float = Field(0.08, gt=0, le=0.25)
+    edge_scroll_band: float = Field(0.12, gt=0, le=0.25)
+    edge_scroll_dwell_ms: int = Field(200, ge=0, le=2000)
     # Snap gaze onto the nearest clickable control within this radius (physical
     # px); webcam gaze error (~90 px) is larger than small buttons.
     target_snap_enabled: bool = True

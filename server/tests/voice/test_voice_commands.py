@@ -316,3 +316,132 @@ def test_other_websites_cannot_use_the_voice_routes(client):
                        headers={"Origin": EVIL}).status_code == 403
     assert client.put("/api/desktop/voice-shortcuts", json={"shortcuts": []},
                       headers={"Origin": EVIL}).status_code == 403
+
+
+# --- Live status: Listening / Dictating preview / Unrecognized ----------------------------------
+
+def test_mic_on_says_listening(voice):
+    controller, log, _ = voice
+    controller.toggle()
+    assert log["feedback"][-1][0].startswith("\U0001F3A4 Listening")
+
+
+def test_dictation_preview_shows_the_words_while_still_speaking(voice):
+    controller, log, clock = voice
+    controller.toggle()
+    say(controller, "start typing")
+    for words in ("hi", "hi I'm", "hi I'm Knox"):  # SAPI hypotheses, all in one tick
+        controller._recognizer.on_partial(words)
+    controller.process_pending()
+    assert log["feedback"][-1] == ("\U0001F3A4 Dictating: hi I'm Knox…", None)  # only the latest
+    assert log["keys"] == []                                                # nothing typed yet
+    clock["t"] += 1.0
+    say(controller, "Hi I'm Knoxville")                                     # the final words
+    typed = "".join(e[1] for batch in log["keys"] for e in batch if e[0] == "char")
+    assert typed == "Hi I'm Knoxville"
+
+
+def test_no_dictation_preview_in_command_mode(voice):
+    controller, log, _ = voice
+    controller.toggle()
+    before = list(log["feedback"])
+    controller._recognizer.on_partial("go to face")
+    controller.process_pending()
+    assert log["feedback"] == before
+
+
+def test_dictation_preview_is_throttled_and_keeps_typing_awake(voice):
+    controller, log, clock = voice
+    controller.toggle()
+    say(controller, "start typing")
+    count = len(log["feedback"])
+    controller._recognizer.on_partial("one")
+    controller.process_pending()
+    controller._recognizer.on_partial("one two")
+    controller.process_pending()             # same instant: not refreshed again
+    assert len(log["feedback"]) == count + 1
+    clock["t"] = TYPING_IDLE_S - 1
+    controller._recognizer.on_partial("one two three")
+    controller.process_pending()
+    clock["t"] = TYPING_IDLE_S + 5            # a minute since "start typing", but speech went on
+    controller.process_pending()
+    assert controller.typing
+
+
+def test_a_partial_that_is_the_final_phrase_is_not_shown_after_it(voice):
+    controller, log, _ = voice
+    controller.toggle()
+    say(controller, "start typing")
+    controller._recognizer.on_partial("hello")
+    controller._recognizer.on_heard(Heard("hello", 0.9, False))
+    controller.process_pending()
+    assert log["feedback"][-1] == ('✔ Typed "hello"', True)
+
+
+# --- Typing into the focused box: keystrokes, then the paste fallback ---------------------------
+
+def test_typing_uses_keystrokes_and_does_not_paste_when_windows_takes_them():
+    sent, pasted = [], []
+    typer = VoiceTyper(send_events=lambda events: sent.append(events) or True, paste=pasted.append, mode="keys")
+    typer.type_text("Hello")
+    assert sent and pasted == [] and typer.pasted == 0
+
+
+def test_typing_falls_back_to_paste_when_keystrokes_are_dropped():
+    pasted = []
+    typer = VoiceTyper(send_events=lambda events: False,
+                       paste=lambda text: pasted.append(text) or True, mode="keys")
+    typer.type_text("Hello")
+    typer.type_text("there")
+    assert pasted == ["Hello", " there"]   # same spacing as typed phrases
+    assert typer.pasted == 2
+
+
+def test_paste_mode_pastes_every_phrase(monkeypatch):
+    monkeypatch.setenv("VOICE_TYPING", "paste")
+    sent, pasted = [], []
+    typer = VoiceTyper(send_events=sent.append, paste=lambda text: pasted.append(text) or True)
+    assert typer.mode == "paste"
+    typer.type_text("kumusta")
+    typer.send()                             # Enter is still a key press
+    assert pasted == ["kumusta"]
+    assert sent == [[("key", VK_RETURN, False), ("key", VK_RETURN, True)]]
+
+
+def test_unknown_typing_mode_means_keystrokes(monkeypatch):
+    monkeypatch.setenv("VOICE_TYPING", "telepathy")
+    assert VoiceTyper(send_events=lambda e: True, paste=lambda t: True).mode == "keys"
+
+
+def test_send_input_reports_success_off_windows_without_sending(monkeypatch):
+    from app.voice import typing as voice_typing
+
+    monkeypatch.setattr(voice_typing.sys, "platform", "linux")
+    assert voice_typing.send_input(text_events("hi")) is True
+    assert voice_typing.paste_text("hi") is False
+
+
+def test_pasted_text_is_kept_out_of_clipboard_history():
+    from app.voice import typing as voice_typing
+
+    assert "ExcludeClipboardContentFromMonitorProcessing" in voice_typing.PRIVATE_FORMATS
+    assert "CanIncludeInClipboardHistory" in voice_typing.PRIVATE_FORMATS
+    assert "CanUploadToCloudClipboard" in voice_typing.PRIVATE_FORMATS
+
+
+def test_recogniser_ends_dictated_sentences_sooner_and_pumps_often():
+    from app.voice import recognizer
+
+    assert recognizer.DICTATION_END_MS < 500        # Windows' default
+    assert recognizer.PUMP_EVERY_S <= 0.02
+
+
+def test_speech_that_matches_no_command_says_so(voice):
+    """Windows reports "Go to Netflix" (no such command) as a false recognition with no words."""
+    controller, log, _ = voice
+    controller.toggle()
+    controller._recognizer.on_heard(Heard("", 0.0, False))
+    controller.process_pending()
+    text, ok = log["feedback"][-1]
+    assert ok is False and text.startswith("✖ Unrecognized / invalid input: Not a command I know")
+    assert log["urls"] == [] and log["apps"] == []

@@ -471,6 +471,8 @@ class TrackingWorker:
         self._handle_commands()
         with contextlib.suppress(Exception):  # panel revision: act on what the microphone heard
             self._extras.voice_tick()
+        with contextlib.suppress(Exception):  # panel revision: low-latency edge scroll between frames
+            self._extras.scroll_tick(time.monotonic())
         if self._quitting:
             return
         if self._tick_count % STOP_CHECK_EVERY_TICKS == 0 and self.pid_file.stop_requested():
@@ -627,7 +629,7 @@ class TrackingWorker:
             gx, gy = x, y
         self._draw(gx, gy, DISTANCE_TEXT.get(distance) or POSTURE_TEXT.get(self.posture.change))
         with contextlib.suppress(Exception):  # H4c: edge-dwell scroll
-            self._extras.cursor_drawn(gx, gy, now_s)
+            self._extras.cursor_drawn(gx, gy, now_s, raw=self._raw_point)
         self.blink_anchor.record(now_s, gx, gy, reading.left_ear, reading.right_ear)
 
     def _record_cursor(self, reading, estimate, step, shown, started, nav_done, moved):

@@ -172,11 +172,11 @@ class ControlBar:
                               fg=BACKGROUND if paused else TEXT)
 
     def set_mic(self, listening: bool, typing: bool):
-        """Microphone indicator: off (grey), listening for commands (red), voice typing (amber)."""
+        """Microphone status: off (grey), listening for commands (red), dictating (amber; press to stop)."""
         if typing:
-            self._mic.configure(text="🎤 Typing: stop", bg=WARNING, fg=BACKGROUND)
+            self._mic.configure(text="🎤 Dictating", bg=WARNING, fg=BACKGROUND)
         elif listening:
-            self._mic.configure(text="🎤 Mic: on", bg=ERROR, fg=BACKGROUND)
+            self._mic.configure(text="🎤 Listening", bg=ERROR, fg=BACKGROUND)
         else:
             self._mic.configure(text="Mic: off", bg=PANEL, fg=TEXT)
 

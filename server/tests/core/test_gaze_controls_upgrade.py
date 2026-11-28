@@ -26,7 +26,7 @@ from app.core.detection.blink_detector import (
     BlinkDetector,
 )
 from app.workers import click_learning
-from app.workers.edge_scroll import SCROLL_EVERY_S, EdgeScroller
+from app.workers.edge_scroll import EdgeScroller
 from app.workers.tracking_worker import CLICK_GAZE_SKIP_S, TrackingWorker
 
 OPEN, CLOSED = 0.30, 0.05
@@ -232,35 +232,41 @@ def test_a_snapped_click_feeds_the_learner_and_updates_the_correction():
 
 # --- Edge scroll speeds up -----------------------------------------------------------------
 
+def _edge_rate(calls, t0, t1):
+    return sum(abs(d) for t, d in calls if t0 <= t < t1)
+
+
 def test_edge_scroll_speeds_up_the_longer_you_look():
     calls = []
     settings = get_settings().model_copy(update={"edge_scroll_enabled": True,
-                                                 "edge_scroll_band": 0.08, "dwell_ms": 700})
-    scroller = EdgeScroller(settings, 1920, 1080, wheel=lambda x, y, n: calls.append(n) or True)
+                                                 "edge_scroll_band": 0.08, "edge_scroll_dwell_ms": 200})
     t = 0.0
-    while t <= 0.7 + 4.0:
-        scroller.update(900, 1070, t)  # bottom band: scroll down
+    scroller = EdgeScroller(settings, 1920, 1080,
+                            wheel=lambda x, y, d: calls.append((t, d)) or True)
+    while t <= 0.2 + 5.0:
+        scroller.update(900, 1050, t)  # bottom band, part way in: scroll down
         t += 0.02
-    assert calls[0] == -1
-    assert set(calls) == {-1, -2, -3}
-    assert calls == sorted(calls, reverse=True)  # never slows down while looking
-    steps = len(calls)
-    assert steps == pytest.approx(4.0 / SCROLL_EVERY_S, abs=2)
+    assert all(d < 0 for _, d in calls)
+    first, last = _edge_rate(calls, 0.5, 1.5), _edge_rate(calls, 4.2, 5.2)
+    assert last > 1.3 * first          # long holds speed up (x1.5 boost after 2 s)
 
 
 def test_a_new_look_at_the_edge_starts_slow_again():
     calls = []
     settings = get_settings().model_copy(update={"edge_scroll_enabled": True,
-                                                 "edge_scroll_band": 0.08, "dwell_ms": 700})
-    scroller = EdgeScroller(settings, 1920, 1080, wheel=lambda x, y, n: calls.append(n) or True)
+                                                 "edge_scroll_band": 0.08, "edge_scroll_dwell_ms": 200})
     t = 0.0
-    while t <= 4.0:
-        scroller.update(900, 10, t)
+    scroller = EdgeScroller(settings, 1920, 1080,
+                            wheel=lambda x, y, d: calls.append((t, d)) or True)
+    while t <= 4.5:
+        scroller.update(900, 30, t)
         t += 0.02
+    boosted = _edge_rate(calls, 3.5, 4.5)
     scroller.update(900, 540, t)  # looks away
-    calls.clear()
     t += 0.02
-    while t <= 4.0 + 0.75:
-        scroller.update(900, 10, t)
+    restart = t
+    while t <= restart + 1.25:
+        scroller.update(900, 30, t)
         t += 0.02
-    assert calls == [1]
+    fresh = _edge_rate(calls, restart + 0.25, restart + 1.25)
+    assert 0 < fresh < boosted / 1.3   # the boost is gone: a fresh look starts at the normal speed

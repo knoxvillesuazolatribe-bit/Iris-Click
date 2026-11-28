@@ -19,7 +19,8 @@ from app.models.system_log import SystemLog
 from app.models.user import User
 from app.services import active_user
 from app.workers import extra_keys, tracking_worker
-from app.workers.edge_scroll import DOWN, GAP_RESET_S, SCROLL_EVERY_S, UP, EdgeScroller
+from app.workers.edge_scroll import (DOWN, GAP_RESET_S, MAX_SPEED, MIN_SPEED, MIN_STEP, STALE_S, UP,
+                                     WHEEL_DELTA, EdgeScroller, speed_for)
 from app.workers.screenshot_capture import COOLDOWN_S, MAX_CLOSURE_S, ScreenshotTaker
 from app.workers.tracking_worker import TrackingWorker
 
@@ -30,18 +31,21 @@ W, H = 1920, 1080
 def settings(tmp_path):
     return get_settings().model_copy(update={
         "screenshots_dir": tmp_path / "screenshots", "edge_scroll_enabled": True,
-        "edge_scroll_band": 0.08, "dwell_ms": 700})
+        "edge_scroll_band": 0.08, "edge_scroll_dwell_ms": 200, "dwell_ms": 700})
 
 
-# --- Edge scroll -----------------------------------------------------------------
+# --- Edge scroll (low latency: short start, proportional, continuous) ---------------------
 
 class Wheel:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, x, y, notches):
-        self.calls.append((x, y, notches))
+    def __call__(self, x, y, delta):
+        self.calls.append((x, y, delta))
         return True
+
+    def total(self):
+        return sum(delta for _, _, delta in self.calls)
 
 
 def _scroller(settings, exclude=list, **overrides):
@@ -50,13 +54,13 @@ def _scroller(settings, exclude=list, **overrides):
     return scroller, wheel
 
 
-def _hold(scroller, x, y, start, seconds, step=0.02):
-    """Feeds a steady gaze for ``seconds``; returns the directions scrolled."""
+def _hold(scroller, x, y, start, seconds, step=0.02, raw=None):
+    """Feeds a steady gaze for ``seconds``; returns (time, direction) of each scroll."""
     scrolled, t = [], start
     while t <= start + seconds + 1e-9:
-        direction = scroller.update(x, y, t)
+        direction = scroller.update(x, y, t, raw=raw)
         if direction:
-            scrolled.append((round(t, 2), direction))
+            scrolled.append((round(t, 3), direction))
         t += step
     return scrolled
 
@@ -69,40 +73,134 @@ def test_band_is_eight_percent_of_the_height(settings):
     assert scroller.zone(500, H / 2) is None
 
 
-def test_no_scroll_before_the_dwell_time(settings):
+def test_default_band_and_start_wait_are_the_low_latency_ones():
+    defaults = get_settings().model_copy(update={"edge_scroll_enabled": True})
+    scroller = EdgeScroller(defaults, W, H)
+    assert scroller.dwell_s == pytest.approx(0.2)        # not the 0.7 s click dwell
+    assert scroller.band_px == round(H * 0.12)
+
+
+def test_no_scroll_before_the_short_start_wait(settings):
     scroller, wheel = _scroller(settings)
-    assert _hold(scroller, 900, 20, 0.0, 0.68) == []
+    assert _hold(scroller, 900, 20, 0.0, 0.18) == []
     assert wheel.calls == []
 
 
-def test_scrolls_up_at_mid_screen_while_the_gaze_stays(settings):
+def test_scrolling_starts_200_ms_after_reaching_the_band(settings):
     scroller, wheel = _scroller(settings)
-    scrolled = _hold(scroller, 900, 20, 0.0, 1.5)
-    assert scrolled[0][0] == pytest.approx(0.70, abs=0.03)
-    assert all(direction == UP for _, direction in scrolled)
-    assert len(scrolled) == 1 + int((1.5 - 0.7) / SCROLL_EVERY_S)
-    assert wheel.calls[0] == (900, H // 2, 1)  # cursor's x, middle of the screen
+    scrolled = _hold(scroller, 900, 20, 0.0, 0.3)
+    assert scrolled[0][0] == pytest.approx(0.20, abs=0.021)
+    assert wheel.calls[0][:2] == (900, H // 2)  # gaze's x, middle of the screen
+    assert wheel.calls[0][2] > 0                # up
+
+
+def test_start_wait_follows_its_own_setting_not_the_click_dwell(settings):
+    scroller, _ = _scroller(settings, edge_scroll_dwell_ms=500, dwell_ms=1500)
+    assert _hold(scroller, 900, 20, 0.0, 0.48) == []
+    assert _hold(scroller, 900, 20, 0.5, 0.05)
+
+
+def test_scrolls_continuously_in_small_steps(settings):
+    scroller, wheel = _scroller(settings)
+    _hold(scroller, 900, 20, 0.0, 1.2)
+    steps = [delta for _, _, delta in wheel.calls]
+    assert len(steps) >= 15                     # a glide, not a notch every 0.2 s
+    assert all(MIN_STEP <= s < WHEEL_DELTA for s in steps)
+
+
+def test_speed_is_proportional_to_how_deep_the_gaze_is(settings):
+    shallow, shallow_wheel = _scroller(settings)
+    deep, deep_wheel = _scroller(settings)
+    _hold(shallow, 900, 80, 0.0, 1.2)           # just inside the band's inner edge
+    _hold(deep, 900, 2, 0.0, 1.2)               # at the screen's edge
+    assert deep_wheel.total() > 3 * shallow_wheel.total() > 0
+    assert speed_for(0.0) == MIN_SPEED and speed_for(1.0) == MAX_SPEED
+    assert speed_for(0.25) < speed_for(0.5) < speed_for(0.75)
+
+
+def test_one_second_at_the_edge_scrolls_about_the_expected_amount(settings):
+    scroller, wheel = _scroller(settings)
+    _hold(scroller, 900, H - 1, 0.0, 1.2)       # bottom edge: full speed, down
+    assert wheel.total() < 0
+    assert abs(wheel.total()) == pytest.approx(MAX_SPEED * 1.0, rel=0.2)
 
 
 def test_bottom_band_scrolls_down(settings):
     scroller, wheel = _scroller(settings)
-    _hold(scroller, 300, H - 5, 0.0, 0.8)
-    assert wheel.calls == [(300, H // 2, -1)]
+    _hold(scroller, 300, H - 5, 0.0, 0.5)
+    assert wheel.calls and all(delta < 0 for _, _, delta in wheel.calls)
+    assert {x for x, _, _ in wheel.calls} == {300}
 
 
-def test_leaving_the_band_stops_and_resets_the_dwell(settings):
+def test_jitter_just_past_the_band_keeps_scrolling(settings):
     scroller, wheel = _scroller(settings)
-    _hold(scroller, 900, 20, 0.0, 0.8)
-    assert len(wheel.calls) == 1
-    assert scroller.update(900, 500, 0.82) is None
-    assert _hold(scroller, 900, 20, 0.84, 0.6) == []  # a fresh dwell is needed
+    _hold(scroller, 900, 20, 0.0, 0.4)
+    before = len(wheel.calls)
+    # Hops up to 18 px past the band's inner edge (86 px) and back: inside the exit margin.
+    t = 0.42
+    for y in (100, 60, 104, 40, 100, 30) * 3:
+        scroller.update(900, y, t)
+        t += 0.033
+    assert len(wheel.calls) > before + 5        # never stopped, no new wait
 
 
-def test_a_gap_in_updates_resets_the_dwell(settings):
-    """Paused, eyes closed, mouse in use: the worker stops calling update."""
+def test_leaving_the_band_stops_and_needs_a_new_wait(settings):
     scroller, wheel = _scroller(settings)
-    _hold(scroller, 900, 20, 0.0, 0.6)
-    assert _hold(scroller, 900, 20, 0.6 + GAP_RESET_S + 0.05, 0.3) == []
+    _hold(scroller, 900, 20, 0.0, 0.4)
+    assert scroller.update(900, 500, 0.42) is None
+    calls = len(wheel.calls)
+    assert scroller.tick(0.44) is None          # no glide after leaving
+    assert _hold(scroller, 900, 20, 0.46, 0.15) == []  # a fresh start wait
+    assert len(wheel.calls) == calls
+
+
+def test_ticks_between_camera_frames_keep_it_gliding(settings):
+    scroller, wheel = _scroller(settings)
+    t, frame_every, next_frame = 0.0, 1 / 30, 0.0
+    by_tick = 0
+    while t <= 1.0:
+        if t >= next_frame:
+            scroller.update(900, 2, t)
+            next_frame += frame_every
+        elif scroller.tick(t):
+            by_tick += 1
+        t += 0.01
+    assert by_tick > 10                          # scroll steps sent between frames too
+
+
+def test_ticks_stop_soon_after_frames_stop(settings):
+    """Paused, eyes closed, mouse in use: the worker stops feeding positions."""
+    scroller, wheel = _scroller(settings)
+    _hold(scroller, 900, 2, 0.0, 0.5)
+    calls = len(wheel.calls)
+    for i in range(1, 30):
+        scroller.tick(0.5 + STALE_S + 0.01 * i)
+    assert len(wheel.calls) == calls
+
+
+def test_a_gap_in_updates_resets_the_wait(settings):
+    scroller, wheel = _scroller(settings)
+    _hold(scroller, 900, 20, 0.0, 0.15)
+    assert _hold(scroller, 900, 20, 0.15 + GAP_RESET_S + 0.05, 0.15) == []
+    assert wheel.calls == []
+
+
+def test_raw_gaze_reaches_the_band_before_the_gliding_cursor(settings):
+    """The drawn cursor can sit on a tab-bar button below the band; the eyes are already there."""
+    scroller, wheel = _scroller(settings)
+    scrolled = _hold(scroller, 900, 200, 0.0, 0.5, step=1 / 30, raw=(900, 10))
+    assert scrolled and scrolled[0][1] == UP
+    assert scrolled[0][0] <= 0.25
+
+
+def test_one_jittery_raw_frame_does_not_scroll(settings):
+    scroller, wheel = _scroller(settings)
+    t = 0.0
+    for i in range(30):
+        raw = (900, 5) if i == 10 else (900, 540)  # a single wild frame at the top
+        scroller.update(900, 540, t, raw=raw)
+        scroller.tick(t + 0.017)
+        t += 1 / 30
     assert wheel.calls == []
 
 
@@ -148,16 +246,20 @@ def test_control_bar_inset_follows_where_the_bar_is():
     assert control_bar_inset(bar(600), H) == 0          # dragged down the screen
 
 
+def test_scroll_banner_is_refreshed_not_flooded(settings):
+    shown = []
+    scroller = EdgeScroller(settings, W, H, wheel=Wheel(), top_inset=lambda: 80,
+                            on_scroll=lambda *a, **k: shown.append((a, k)))
+    _hold(scroller, 900, 100, 0.0, 1.2)
+    assert 2 <= len(shown) <= 5                     # every ~0.3 s, not every step
+    assert shown[0][1]["top_px"] == 80              # banner sits below the docked bar
+
+
 def test_disabled_never_scrolls(settings):
     scroller, wheel = _scroller(settings, edge_scroll_enabled=False)
     assert _hold(scroller, 900, 20, 0.0, 2.0) == []
+    assert scroller.tick(1.0) is None
     assert wheel.calls == []
-
-
-def test_dwell_follows_the_dwell_setting(settings):
-    scroller, _ = _scroller(settings, dwell_ms=1200)
-    assert _hold(scroller, 900, 20, 0.0, 1.15) == []
-    assert _hold(scroller, 900, 20, 1.17, 0.1)
 
 
 # --- Screenshot ------------------------------------------------------------------

@@ -101,5 +101,10 @@ class WorkerExtras:
             return []
         return tk_button_targets(self.keyboard.win)
 
-    def cursor_drawn(self, x: float, y: float, now: float) -> None:
-        self.edge_scroll.update(x, y, now)
+    def cursor_drawn(self, x: float, y: float, now: float,
+                     raw: tuple[float, float] | None = None) -> None:
+        self.edge_scroll.update(x, y, now, raw=raw)
+
+    def scroll_tick(self, now: float) -> None:
+        """Every worker tick (20 ms), between camera frames: keeps an edge scroll gliding."""
+        self.edge_scroll.tick(now)

@@ -80,10 +80,10 @@ class WorkerNotes:
         border = BORDER if ok is None else VALID_BORDER if ok else INVALID_BORDER
         self._queue.put((text, border, FEEDBACK_MS, False))
 
-    def show_scroll(self, direction: str, band_px: int, duration_ms: int) -> None:
-        """Tk thread: a banner just inside the band being scrolled."""
+    def show_scroll(self, direction: str, band_px: int, duration_ms: int, top_px: int = 0) -> None:
+        """Tk thread: a banner just inside the band being scrolled (``top_px``: where the top band starts)."""
         if direction == "up":
-            self._scroll.show("▲ Scrolling up", self._screen_w // 2, band_px + GAP_PX, duration_ms)
+            self._scroll.show("▲ Scrolling up", self._screen_w // 2, top_px + band_px + GAP_PX, duration_ms)
         else:
             self._scroll.show("▼ Scrolling down", self._screen_w // 2,
                               self._screen_h - band_px - GAP_PX, duration_ms, below=False)
