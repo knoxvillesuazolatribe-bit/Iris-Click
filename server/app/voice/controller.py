@@ -172,8 +172,10 @@ class VoiceController:
         elif result.kind == cmd.ACTION:
             self._act(result)
         else:  # DICTATION
-            self.typer.type_text(result.text or "")
-            self._feedback(f"✔ {result.reason}", True)
+            if self.typer.type_text(result.text or ""):
+                self._feedback(f"✔ {result.reason}", True)
+            else:
+                self._feedback("✖ Could not type into this app", False)
         return result
 
     def _navigate(self, result: cmd.Classified) -> None:

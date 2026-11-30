@@ -5,9 +5,9 @@ it works in any app and in rich-text boxes such as Facebook Messenger's chat box
 (which ignores text set from outside but accepts real key presses). IrisClick's
 control bar never takes focus, so the user's text box keeps it.
 
-Fallback: a few programs drop typed Unicode keystrokes. When Windows does not take
-every keystroke (or VOICE_TYPING=paste is set), the phrase is pasted instead
-(clipboard + Ctrl+V). The pasted text is marked so Windows leaves it out of
+Fallback: when Windows takes none of the keystrokes (or VOICE_TYPING=paste is set),
+the phrase is pasted instead (clipboard + Ctrl+V), but only when the clipboard is empty
+or holds plain text: an image, file or formatted copy could not be put back. The pasted text is marked so Windows leaves it out of
 clipboard history and the cloud clipboard (RA 10173: a dictated message is
 private), and the text that was on the clipboard before is put back a moment later.
 """
@@ -49,8 +49,8 @@ def key_combo(*vks: int) -> list[Event]:
 class VoiceTyper:
     """Keeps a space between dictated phrases; send = Enter, clear = Ctrl+A then Delete.
 
-    ``send_events`` returns False when Windows did not take every keystroke; the phrase
-    is then pasted with ``paste`` (which is also used for every phrase in "paste" mode).
+    ``send_events`` returns False when Windows took no keystrokes; the phrase is then
+    pasted with ``paste``. In "paste" mode it is pasted first and typed if that is refused.
     """
 
     def __init__(self, send_events: Callable[[list[Event]], bool | None] | None = None,
@@ -65,16 +65,22 @@ class VoiceTyper:
     def reset(self) -> None:
         self.typed_any = False
 
-    def type_text(self, text: str) -> None:
+    def type_text(self, text: str) -> bool:
+        """False if the phrase could be neither typed nor pasted."""
         if not text:
-            return
+            return True
         phrase = (" " if self.typed_any else "") + text
-        if self.mode == "paste" or self._send(text_events(phrase)) is False:
-            if self._paste(phrase):
-                self.pasted += 1
+        for way in (("paste", "keys") if self.mode == "paste" else ("keys", "paste")):
+            if way == "keys":
+                done = self._send(text_events(phrase)) is not False
             else:
-                logger.warning("Voice typing: the phrase could not be typed or pasted")
-        self.typed_any = True
+                done = self._paste(phrase)
+                self.pasted += int(done)
+            if done:
+                self.typed_any = True
+                return True
+        logger.warning("Voice typing: the phrase could not be typed or pasted")
+        return False
 
     def send(self) -> None:
         self._send(key_combo(VK_RETURN))
@@ -90,7 +96,7 @@ class VoiceTyper:
 
 
 def send_input(events: list[Event]) -> bool:
-    """Windows only: one SendInput call for the whole phrase. False if Windows took fewer keys."""
+    """Windows only: one SendInput call for the whole phrase. False if Windows took none of the keys."""
     if sys.platform != "win32" or not events:
         return True
     from ctypes import wintypes
@@ -121,13 +127,15 @@ def send_input(events: list[Event]) -> bool:
             inputs.append(INPUT(INPUT_KEYBOARD, _U(ki=ki)))
     array = (INPUT * len(inputs))(*inputs)
     sent = ctypes.windll.user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
-    return sent == len(inputs)
+    return sent > 0  # after a partial send, pasting as well would repeat the words
 
 
 # ---- clipboard paste fallback -------------------------------------------------------------
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
+# CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE: Windows derives the rest from the Unicode text.
+PLAIN_TEXT_FORMATS = frozenset({1, 7, CF_UNICODETEXT, 16})
 # Registered clipboard formats that keep a copy out of Win+V history and the cloud clipboard.
 PRIVATE_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory",
                    "CanUploadToCloudClipboard")
@@ -183,50 +191,65 @@ def _set_private_text(user32, kernel32, text: str | None) -> None:
             _put_bytes(user32, kernel32, fmt, (0).to_bytes(4, "little"))
 
 
-def read_clipboard_text() -> str | None:
-    if sys.platform != "win32":
-        return None
-    user32, kernel32 = _clipboard_api()
-    if not _open_clipboard(user32):
+def _format_list(user32) -> list[int]:
+    """The formats on the (already open) clipboard."""
+    formats, fmt = [], user32.EnumClipboardFormats(0)
+    while fmt:
+        formats.append(fmt)
+        fmt = user32.EnumClipboardFormats(fmt)
+    return formats
+
+
+def _read_text(user32, kernel32) -> str | None:
+    """The text on the (already open) clipboard."""
+    handle = user32.GetClipboardData(CF_UNICODETEXT)
+    pointer = kernel32.GlobalLock(handle) if handle else None
+    if not pointer:
         return None
     try:
-        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-            return None
-        handle = user32.GetClipboardData(CF_UNICODETEXT)
-        pointer = kernel32.GlobalLock(handle) if handle else None
-        if not pointer:
-            return None
-        try:
-            return ctypes.wstring_at(pointer)
-        finally:
-            kernel32.GlobalUnlock(handle)
+        return ctypes.wstring_at(pointer)
     finally:
-        user32.CloseClipboard()
+        kernel32.GlobalUnlock(handle)
 
 
-def paste_text(text: str, send_events: Callable[[list[Event]], bool | None] = send_input,
+def can_restore(formats: list[int], text: str | None) -> bool:
+    """Only an empty clipboard or plain text can be put back whole. An image, file or
+    formatted copy cannot, so it is never replaced."""
+    return not formats or (text is not None and set(formats) <= PLAIN_TEXT_FORMATS)
+
+
+def paste_text(text: str, send_events: Callable[[list[Event]], bool | None] | None = None,
                restore_after_s: float = RESTORE_CLIPBOARD_AFTER_S) -> bool:
-    """Windows only: pastes ``text`` into the focused box, then puts the earlier clipboard text back."""
+    """Windows only: pastes ``text`` into the focused box, then puts the earlier clipboard text back.
+
+    False, with the clipboard untouched, if what is on it could not be put back afterwards.
+    """
     if sys.platform != "win32" or not text:
         return False
-    previous = read_clipboard_text()
     user32, kernel32 = _clipboard_api()
     if not _open_clipboard(user32):
         return False
     try:
+        formats = _format_list(user32)
+        previous = _read_text(user32, kernel32) if CF_UNICODETEXT in formats else None
+        private = {user32.RegisterClipboardFormatW(name) for name in PRIVATE_FORMATS}
+        if not can_restore([f for f in formats if f not in private], previous):
+            return False
         _set_private_text(user32, kernel32, text)
     finally:
         user32.CloseClipboard()
-    send_events(key_combo(VK_CONTROL, ord("V")))
+    ours = user32.GetClipboardSequenceNumber()
+    pasted = (send_events or send_input)(key_combo(VK_CONTROL, ord("V"))) is not False
 
     def restore():
         if _open_clipboard(user32):
             try:
-                _set_private_text(user32, kernel32, previous)  # None: leaves it empty
+                if user32.GetClipboardSequenceNumber() == ours:  # else the user copied something new
+                    _set_private_text(user32, kernel32, previous)  # None: leaves it empty
             finally:
                 user32.CloseClipboard()
 
     timer = threading.Timer(restore_after_s, restore)
     timer.daemon = True
     timer.start()
-    return True
+    return pasted

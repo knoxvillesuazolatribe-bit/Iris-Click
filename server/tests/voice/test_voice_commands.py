@@ -445,3 +445,34 @@ def test_speech_that_matches_no_command_says_so(voice):
     text, ok = log["feedback"][-1]
     assert ok is False and text.startswith("✖ Unrecognized / invalid input: Not a command I know")
     assert log["urls"] == [] and log["apps"] == []
+
+
+def test_failed_typing_is_reported_not_shown_as_typed(voice):
+    controller, log, _ = voice
+    controller.typer = VoiceTyper(send_events=lambda events: False, paste=lambda text: False, mode="keys")
+    controller.toggle()
+    say(controller, "start typing")
+    say(controller, "hello")
+    assert log["feedback"][-1] == ("\u2716 Could not type into this app", False)
+
+
+def test_paste_mode_types_when_the_clipboard_cannot_be_used():
+    sent = []
+    typer = VoiceTyper(send_events=lambda events: sent.append(events) or True,
+                       paste=lambda text: False, mode="paste")
+    assert typer.type_text("hi") is True
+    assert sent == [text_events("hi")] and typer.pasted == 0
+
+
+@pytest.mark.parametrize(("formats", "text", "ok"), [
+    ([], None, True),                      # empty
+    ([13, 16, 1, 7], "copied", True),      # plain text
+    ([2, 8, 17], None, False),             # an image
+    ([15], None, False),                   # files
+    ([13, 1, 7, 16, 49300], "x", False),   # formatted text (HTML, Word)
+    ([13], None, False),                   # text that could not be read
+])
+def test_paste_never_replaces_a_clipboard_it_cannot_put_back(formats, text, ok):
+    from app.voice.typing import can_restore
+
+    assert can_restore(formats, text) is ok
