@@ -171,7 +171,7 @@ class FakeRecognizer:
 
 @pytest.fixture
 def voice(shortcut_file):
-    log = {"feedback": [], "urls": [], "apps": [], "keys": [], "state": []}
+    log = {"feedback": [], "badge": [], "clicks": [], "scrolls": [], "urls": [], "apps": [], "keys": [], "state": []}
     clock = {"t": 0.0}
     controller = VoiceController(
         feedback=lambda text, ok: log["feedback"].append((text, ok)),
@@ -179,7 +179,10 @@ def voice(shortcut_file):
         open_url=log["urls"].append, open_app=log["apps"].append,
         typer=VoiceTyper(send_events=log["keys"].append),
         directory=lambda: shortcuts.directory(shortcut_file),
-        recognizer_factory=FakeRecognizer, clock=lambda: clock["t"])
+        recognizer_factory=FakeRecognizer, clock=lambda: clock["t"],
+        badge=lambda text, kind: log["badge"].append((text, kind)),
+        click=lambda: log["clicks"].append(1) or True,
+        scroll=lambda direction: log["scrolls"].append(direction) or True)
     return controller, log, clock
 
 
@@ -244,7 +247,7 @@ def test_stop_typing_button_and_mic_off_end_typing(voice):
     controller, _, _ = voice
     controller.toggle()
     say(controller, "start typing")
-    controller.stop_typing()
+    controller.toggle_dictation()
     assert not controller.typing and controller.listening
     say(controller, "start typing")
     controller.toggle()
@@ -320,10 +323,10 @@ def test_other_websites_cannot_use_the_voice_routes(client):
 
 # --- Live status: Listening / Dictating preview / Unrecognized ----------------------------------
 
-def test_mic_on_says_listening(voice):
+def test_voice_on_says_so(voice):
     controller, log, _ = voice
     controller.toggle()
-    assert log["feedback"][-1][0].startswith("\U0001F3A4 Listening")
+    assert log["feedback"][-1][0].startswith("\U0001F3A4 Voice commands on")
 
 
 def test_dictation_preview_shows_the_words_while_still_speaking(voice):
@@ -333,7 +336,7 @@ def test_dictation_preview_shows_the_words_while_still_speaking(voice):
     for words in ("hi", "hi I'm", "hi I'm Knox"):  # SAPI hypotheses, all in one tick
         controller._recognizer.on_partial(words)
     controller.process_pending()
-    assert log["feedback"][-1] == ("\U0001F3A4 Dictating: hi I'm Knox…", None)  # only the latest
+    assert log["badge"][-1] == ("\u270e Typing: \u201chi I'm Knox\u2026\u201d", "typing")  # only the latest
     assert log["keys"] == []                                                # nothing typed yet
     clock["t"] += 1.0
     say(controller, "Hi I'm Knoxville")                                     # the final words
@@ -354,12 +357,12 @@ def test_dictation_preview_is_throttled_and_keeps_typing_awake(voice):
     controller, log, clock = voice
     controller.toggle()
     say(controller, "start typing")
-    count = len(log["feedback"])
+    count = len(log["badge"])
     controller._recognizer.on_partial("one")
     controller.process_pending()
     controller._recognizer.on_partial("one two")
     controller.process_pending()             # same instant: not refreshed again
-    assert len(log["feedback"]) == count + 1
+    assert len(log["badge"]) == count + 1
     clock["t"] = TYPING_IDLE_S - 1
     controller._recognizer.on_partial("one two three")
     controller.process_pending()
@@ -476,3 +479,125 @@ def test_paste_never_replaces_a_clipboard_it_cannot_put_back(formats, text, ok):
     from app.voice.typing import can_restore
 
     assert can_restore(formats, text) is ok
+
+
+# --- Control bar: badge, quick-action buttons, undo, scroll and click ---------------------------
+
+def test_badge_for_valid_typed_and_invalid_speech(voice):
+    controller, log, _ = voice
+    controller.toggle()
+    say(controller, "Go to Facebook")
+    assert log["badge"][-1] == ("\u2713 Valid: \u201cGo to Facebook\u201d \u2192 Opening Facebook", "valid")
+    controller._recognizer.on_heard(Heard("", 0.0, False))
+    controller.process_pending()
+    assert log["badge"][-1] == ("\u2715 Invalid / Unrecognized command", "invalid")
+    say(controller, "start typing")
+    say(controller, "Hi I'm Knoxville")
+    assert log["badge"][-1] == ("\u270e Typed: \u201cHi I'm Knoxville\u201d", "typing")
+
+
+def test_dictate_button_opens_the_microphone_and_stops_only_the_typing(voice):
+    controller, log, _ = voice
+    assert controller.toggle_dictation() is True
+    assert controller._recognizer.started and controller._recognizer.typing
+    assert log["state"][-1] == (True, True)
+    assert controller.toggle_dictation() is False
+    assert log["state"][-1] == (True, False)       # still listening for commands
+
+
+def test_voice_button_off_while_dictating_closes_the_microphone(voice):
+    controller, log, _ = voice
+    controller.toggle_dictation()
+    controller.toggle()
+    assert not controller._recognizer.started and log["state"][-1] == (False, False)
+
+
+def test_send_button_presses_enter_with_the_microphone_off(voice):
+    controller, log, _ = voice
+    controller.send_pressed()
+    assert log["keys"] == [[("key", VK_RETURN, False), ("key", VK_RETURN, True)]]
+    assert not controller.listening
+
+
+@pytest.mark.parametrize("how", ["button", "clear", "undo"])
+def test_clear_removes_only_the_last_phrase(voice, how):
+    from app.voice.typing import VK_BACK
+
+    controller, log, _ = voice
+    controller.typer._window = lambda: 7
+    controller.toggle_dictation()
+    say(controller, "hello")
+    say(controller, "there")
+    log["keys"].clear()
+    controller.clear_pressed() if how == "button" else say(controller, how)
+    pressed = [e for e in log["keys"][0] if not e[2]]
+    assert pressed == [("key", VK_BACK, False)] * len(" there")
+
+
+def test_clear_never_backspaces_another_window_or_an_old_phrase():
+    sent, where, now = [], [1], [0.0]
+    typer = VoiceTyper(send_events=lambda e: sent.append(e) or True, window=lambda: where[0], clock=lambda: now[0])
+    assert typer.undo() is False                   # nothing dictated yet
+    typer.type_text("hello")
+    where[0] = 2
+    assert typer.undo() is False
+    where[0] = 1
+    typer.type_text("again")
+    now[0] = 61.0
+    assert typer.undo() is False
+    typer.type_text("more")
+    typer.send()
+    assert typer.undo() is False                   # already sent
+    assert len(sent) == 4                          # three phrases and Enter, no Backspace
+
+
+def test_nothing_to_clear_is_shown_as_not_done(voice):
+    controller, log, _ = voice
+    controller.clear_pressed()
+    assert log["badge"][-1] == ("\u2715 No dictated phrase to clear here", "invalid") and log["keys"] == []
+
+
+def test_scroll_and_click_commands(voice):
+    controller, log, _ = voice
+    controller.toggle()
+    for words in ("scroll up", "Scroll down", "Click"):
+        say(controller, words)
+    assert log["scrolls"] == ["up", "down"] and log["clicks"] == [1]
+    say(controller, "start typing")
+    say(controller, "click")                       # while typing it is an ordinary word
+    assert log["clicks"] == [1] and log["badge"][-1][0] == "\u270e Typed: \u201cclick\u201d"
+
+
+def test_voice_click_is_refused_while_tracking_is_paused():
+    from types import SimpleNamespace
+
+    from app.workers.tracking_worker import voice_click
+
+    clicks = []
+    worker = SimpleNamespace(paused=True, mouse=SimpleNamespace(left_click=lambda: clicks.append(1)))
+    assert voice_click(worker) is False and voice_click(None) is False
+    worker.paused = False
+    assert voice_click(worker) is True and clicks == [1]
+
+
+@pytest.mark.parametrize(("text", "kept"), [("send", 0.2), ("click", 0.2), ("go to facebook", 0.6)])
+def test_unsure_short_commands_are_not_boosted(text, kept):
+    from types import SimpleNamespace
+
+    from app.voice.recognizer import CMD_GRAMMAR, Recognizer
+
+    heard = []
+    info = SimpleNamespace(GetText=lambda *a: text, Rule=SimpleNamespace(Confidence=-1), GrammarId=CMD_GRAMMAR)
+    Recognizer(heard.append)._deliver(SimpleNamespace(PhraseInfo=info))
+    assert heard[0].confidence == kept
+    assert (cmd.classify(text, kept, typing=text == "send", known_names={"facebook"}).valid) is (kept > 0.35)
+
+
+def test_every_command_in_the_voice_guide_is_valid():
+    from app.desktop.voice_cheatsheet import COMMAND_LINES, TYPING_LINES
+
+    for lines, typing in ((COMMAND_LINES, False), (TYPING_LINES, True)):
+        for phrases, _ in lines:
+            for phrase in phrases.split(" / "):
+                result = cmd.classify(phrase, typing=typing, known_names={"facebook"})
+                assert result.kind in (cmd.ACTION, cmd.NAVIGATE), phrase

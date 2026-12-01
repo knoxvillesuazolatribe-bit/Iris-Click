@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import weakref
 import webbrowser
 from collections import deque
 from datetime import datetime
@@ -77,6 +78,9 @@ from app.desktop.system_tray import (
     RECENTER,
     TOGGLE_PREVIEW,
     TOGGLE_VOICE,
+    DICTATE,
+    VOICE_CLEAR,
+    VOICE_SEND,
     SystemTray,
 )
 from app.desktop.target_assist import TargetFinder, tk_button_targets
@@ -199,6 +203,14 @@ class PidFile:
         self.stop_path.unlink(missing_ok=True)
 
 
+def voice_click(worker: "TrackingWorker | None") -> bool:
+    """"Click": where the cursor is. Never while tracking is paused."""
+    if worker is None or worker.paused:
+        return False
+    worker.mouse.left_click()
+    return True
+
+
 class TrackingWorker:
     def __init__(self, settings: Settings, tracker: GazeTracker, model, pid_file: PidFile,
                  profile_id: str | None = None, posture=None, aim_error: float | None = None):
@@ -282,12 +294,14 @@ class TrackingWorker:
         self._live = None
         with contextlib.suppress(Exception):
             self._live = LiveState(settings)
+        worker = weakref.ref(self)  # no cycle: see WorkerExtras
         # Phase 6 hooks (H4a/H4c): screenshot and edge scroll. Tracking works without them.
         self._extras = None
         with contextlib.suppress(Exception):
             self._extras = WorkerExtras(self.root, self.bar.win, settings, profile_id,
                                         self.screen_w, self.screen_h, self.voice.announce,
-                                        on_mic_state=self.bar.set_mic)
+                                        on_mic_state=self.bar.set_voice, on_badge=self.bar.set_badge,
+                                        click=lambda: voice_click(worker()))
 
     def run(self):
         self.tray.start()
@@ -434,6 +448,11 @@ class TrackingWorker:
             elif command == MIC:  # panel revision: voice commands / voice typing
                 with contextlib.suppress(Exception):
                     self._extras.mic_pressed()
+            elif command in (DICTATE, VOICE_SEND, VOICE_CLEAR):  # panel revision: the bar's voice buttons
+                with contextlib.suppress(Exception):
+                    voice = self._extras.voice
+                    {DICTATE: voice.toggle_dictation, VOICE_SEND: voice.send_pressed,
+                     VOICE_CLEAR: voice.clear_pressed}[command]()
 
     def _cycle_edge(self, now: float):
         level = next_edge_level(self.navigator.config.edge_sensitivity)

@@ -18,6 +18,8 @@ import threading
 from collections.abc import Callable
 from typing import NamedTuple
 
+from app.voice.commands import CAREFUL_PHRASES
+
 logger = logging.getLogger("irisclick.voice.recognizer")
 
 SGDSInactive, SGDSActive = 0, 1
@@ -225,7 +227,7 @@ class Recognizer:
             text = info.GetText(0, -1, True)
             confidence = CONFIDENCE.get(int(info.Rule.Confidence), 0.6)
             from_commands = int(info.GrammarId) == CMD_GRAMMAR
-            if from_commands:
+            if from_commands and (text or "").strip().lower() not in CAREFUL_PHRASES:
                 confidence = max(confidence, 0.6)  # an exact command phrase matched in full
             self._on_heard(Heard(text or "", confidence, from_commands))
         except Exception:  # noqa: BLE001

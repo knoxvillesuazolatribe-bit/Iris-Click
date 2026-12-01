@@ -3,7 +3,7 @@
 Every recognised phrase is sorted into exactly one kind before anything happens:
 
   NAVIGATE   "go to facebook", "open youtube": a known site, saved shortcut or app
-  ACTION     "start typing", "send", "clear", "new line", "stop typing"
+  ACTION     "start typing", "send", "clear", "new line", "stop typing", "scroll up", "click"
   DICTATION  any other clear speech while typing is on: text to type
   INVALID    empty, unsure, unknown site, no letters, or not a command: nothing happens
 
@@ -18,6 +18,10 @@ from dataclasses import dataclass
 
 NAVIGATE, ACTION, DICTATION, INVALID = "navigate", "action", "dictation", "invalid"
 START_TYPING, STOP_TYPING, SEND, CLEAR, NEW_LINE = "start_typing", "stop_typing", "send", "clear", "new_line"
+CLEAR_ALL, SCROLL_UP, SCROLL_DOWN, CLICK = "clear_all", "scroll_up", "scroll_down", "click"
+# Short words that noise can resemble and that act on the user's app: an unsure match is rejected.
+CAREFUL_PHRASES = frozenset({"click", "click here", "send", "send it", "enter", "press enter", "send message",
+                             "clear", "clear all", "clear message", "clear text", "undo", "undo that"})
 
 # The recogniser's own confidence (0 to 1); below this the phrase is rejected, not guessed.
 MIN_CONFIDENCE = 0.35
@@ -31,9 +35,13 @@ ACTIONS_ANY_MODE = {
     "start typing": START_TYPING, "type message": START_TYPING, "type a message": START_TYPING,
     "start dictation": START_TYPING, "voice typing": START_TYPING,
 }
+ACTIONS_COMMAND = {  # only while not typing: while typing these are ordinary words
+    "scroll up": SCROLL_UP, "scroll down": SCROLL_DOWN, "click": CLICK, "click here": CLICK,
+}
 ACTIONS_TYPING = {
     "send": SEND, "send message": SEND, "send it": SEND, "press enter": SEND, "enter": SEND,
-    "clear": CLEAR, "clear all": CLEAR, "clear message": CLEAR, "clear text": CLEAR,
+    "clear": CLEAR, "clear text": CLEAR, "undo": CLEAR, "undo that": CLEAR,  # the last phrase
+    "clear all": CLEAR_ALL, "clear message": CLEAR_ALL,                      # everything in the box
     "new line": NEW_LINE, "next line": NEW_LINE,
     "stop typing": STOP_TYPING, "stop dictation": STOP_TYPING, "stop voice typing": STOP_TYPING,
     "done typing": STOP_TYPING,
@@ -101,6 +109,8 @@ def classify(text: str | None, confidence: float = 1.0, typing: bool = False,
             return Classified(INVALID, reason="Nothing to type")
         return Classified(DICTATION, text=typed, reason=f'Typed "{typed}"')
 
+    if phrase in ACTIONS_COMMAND:
+        return Classified(ACTION, action=ACTIONS_COMMAND[phrase], reason=_action_label(ACTIONS_COMMAND[phrase]))
     match = NAV_PREFIX.match(phrase)
     if match:
         spoken = match.group("name")
@@ -115,12 +125,14 @@ def classify(text: str | None, confidence: float = 1.0, typing: bool = False,
 
 def _action_label(action: str) -> str:
     return {START_TYPING: "Voice typing on: speak your message", STOP_TYPING: "Voice typing off",
-            SEND: "Sent (Enter)", CLEAR: "Message cleared", NEW_LINE: "New line"}[action]
+            SEND: "Sent (Enter)", CLEAR: "Last phrase cleared", CLEAR_ALL: "Message cleared",
+            NEW_LINE: "New line", SCROLL_UP: "Scrolling up", SCROLL_DOWN: "Scrolling down",
+            CLICK: "Clicked"}[action]
 
 
 def command_phrases(known_names: set[str] | frozenset[str]) -> list[str]:
     """Every exact phrase the command grammar listens for (helps the recogniser hear them)."""
-    phrases = set(ACTIONS_ANY_MODE) | set(ACTIONS_TYPING)
+    phrases = set(ACTIONS_ANY_MODE) | set(ACTIONS_TYPING) | set(ACTIONS_COMMAND)
     for name in known_names:
         phrases.update(f"{prefix} {name}" for prefix in ("go to", "open", "launch", "visit"))
     return sorted(phrases)

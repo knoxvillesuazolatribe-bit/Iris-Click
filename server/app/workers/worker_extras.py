@@ -11,11 +11,14 @@ from collections.abc import Callable
 from app.config import Settings
 from app.desktop.target_assist import tk_button_targets
 from app.workers.both_blink import IGNORED, BothBlinkRouter
-from app.workers.edge_scroll import EdgeScroller
+from app.workers.edge_scroll import WHEEL_DELTA, EdgeScroller, post_wheel
 from app.workers.screenshot_capture import ScreenshotTaker
 from app.workers.virtual_keyboard import VirtualKeyboard
 from app.workers.worker_notes import WorkerNotes
 from app.voice.controller import VoiceController
+
+
+VOICE_SCROLL_NOTCHES = 4  # one "Scroll down"
 
 
 def widget_rect(widget: tk.Misc) -> tuple[int, int, int, int]:
@@ -26,6 +29,9 @@ def widget_rect(widget: tk.Misc) -> tuple[int, int, int, int]:
 def _no_scroll_areas(control_bar: tk.Misc, keyboard: VirtualKeyboard) -> list[tuple[int, int, int, int]]:
     """Edge scroll never starts on the control bar or the open keyboard."""
     areas = [widget_rect(control_bar)]
+    for child in control_bar.winfo_children():  # the open Voice Guide
+        if isinstance(child, tk.Toplevel) and child.winfo_viewable():
+            areas.append(widget_rect(child))
     if keyboard.visible:
         areas.append(widget_rect(keyboard.win))
     return areas
@@ -46,7 +52,9 @@ class WorkerExtras:
     def __init__(self, root: tk.Misc, control_bar: tk.Misc, settings: Settings,
                  profile_id: str | None, screen_w: int, screen_h: int,
                  announce: Callable[[str, float], None] | None = None,
-                 on_mic_state: Callable[[bool, bool], None] = lambda listening, typing: None):
+                 on_mic_state: Callable[[bool, bool], None] = lambda listening, typing: None,
+                 on_badge: Callable[[str, str], None] = lambda text, kind: None,
+                 click: Callable[[], bool] = lambda: False):
         # The callbacks below capture locals, never self: a cycle back to this object
         # would leave the Tk windows to the garbage collector, which may run on another
         # thread, and Tk aborts when it is torn down off its own thread.
@@ -62,8 +70,11 @@ class WorkerExtras:
                                         exclude=lambda: _no_scroll_areas(control_bar, keyboard),
                                         on_scroll=notes.show_scroll,
                                         top_inset=lambda: control_bar_inset(control_bar, screen_h))
-        # Panel revision: voice commands and voice typing (off until the control bar's Mic button).
-        self.voice = VoiceController(feedback=notes.post_feedback, on_state=on_mic_state)
+        # Panel revision: voice commands and voice typing (off until the control bar's Voice button).
+        self.voice = VoiceController(
+            feedback=notes.post_feedback, on_state=on_mic_state, badge=on_badge, click=click,
+            scroll=lambda direction: post_wheel(screen_w // 2, screen_h // 2, VOICE_SCROLL_NOTCHES *
+                                                (WHEEL_DELTA if direction == "up" else -WHEEL_DELTA)))
         self.both = BothBlinkRouter(
             schedule=root.after, cancel=root.after_cancel,
             on_single=lambda: screenshot.take(time.monotonic()),
@@ -79,10 +90,7 @@ class WorkerExtras:
         return self.both.blink(now)
 
     def mic_pressed(self) -> bool:
-        """Mic button: stops voice typing if it is on, else switches the microphone on or off."""
-        if self.voice.typing:
-            self.voice.stop_typing()
-            return True
+        """Voice button: the microphone (and so voice typing) on or off."""
         return self.voice.toggle()
 
     def voice_tick(self) -> None:

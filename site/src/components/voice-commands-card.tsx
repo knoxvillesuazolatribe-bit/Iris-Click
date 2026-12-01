@@ -49,10 +49,10 @@ export function VoiceCommandsCard() {
         <Mic aria-hidden />Voice commands
       </h2>
       <p className="text-lg text-muted-foreground">
-        Turn on <strong>Mic</strong> on the IrisClick control bar, then say <strong>&ldquo;Go to Facebook&rdquo;</strong>.
+        Press <strong>Voice: Off</strong> on the IrisClick control bar to turn it on, then say <strong>&ldquo;Go to Facebook&rdquo;</strong>.
         In Messenger or any other app&rsquo;s text box say <strong>&ldquo;Start typing&rdquo;</strong>, speak your message (you see the
         words as you speak), then <strong>&ldquo;Send&rdquo;</strong> or <strong>&ldquo;Stop typing&rdquo;</strong>. The button shows
-        <strong> 🎤 Listening</strong> for commands and <strong>🎤 Dictating</strong> while typing. The microphone is off until you turn
+        <strong> Voice: Command</strong> for commands and <strong>Voice: Dictating</strong> while typing. The microphone is off until you turn
         it on, and nothing you say leaves this computer.
       </p>
       <p className="text-lg font-semibold">Try how IrisClick checks what it hears:</p>

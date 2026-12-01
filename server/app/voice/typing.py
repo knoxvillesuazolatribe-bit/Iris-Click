@@ -22,10 +22,11 @@ from collections.abc import Callable
 
 logger = logging.getLogger("irisclick.voice.typing")
 
-VK_RETURN, VK_SHIFT, VK_CONTROL, VK_DELETE = 0x0D, 0x10, 0x11, 0x2E
+VK_RETURN, VK_SHIFT, VK_CONTROL, VK_DELETE, VK_BACK = 0x0D, 0x10, 0x11, 0x2E, 0x08
 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
 INPUT_KEYBOARD = 1
 TYPING_MODE_ENV = "VOICE_TYPING"  # "keys" (default) or "paste"
+UNDO_WITHIN_S = 60.0  # after this, "Clear" no longer removes a phrase: the text may have changed
 RESTORE_CLIPBOARD_AFTER_S = 0.4  # long enough for the app to read the pasted text
 
 # A key event: ("char", "x") or ("key", vk, up?)
@@ -46,21 +47,34 @@ def key_combo(*vks: int) -> list[Event]:
     return [("key", vk, False) for vk in vks] + [("key", vk, True) for vk in reversed(vks)]
 
 
+def focused_window() -> int | None:
+    """The window that has keyboard focus (IrisClick's own windows never take it)."""
+    if sys.platform != "win32":
+        return None
+    ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
+    return ctypes.windll.user32.GetForegroundWindow()
+
+
 class VoiceTyper:
-    """Keeps a space between dictated phrases; send = Enter, clear = Ctrl+A then Delete.
+    """Keeps a space between dictated phrases; send = Enter, clear = Ctrl+A then Delete,
+    undo = Backspace over the last phrase.
 
     ``send_events`` returns False when Windows took no keystrokes; the phrase is then
     pasted with ``paste``. In "paste" mode it is pasted first and typed if that is refused.
     """
 
     def __init__(self, send_events: Callable[[list[Event]], bool | None] | None = None,
-                 paste: Callable[[str], bool] | None = None, mode: str | None = None):
+                 paste: Callable[[str], bool] | None = None, mode: str | None = None,
+                 window: Callable[[], int | None] = focused_window,
+                 clock: Callable[[], float] = time.monotonic):
         self._send = send_events or send_input
         self._paste = paste or paste_text
         mode = (mode if mode is not None else os.environ.get(TYPING_MODE_ENV, "keys")).strip().lower()
         self.mode = "paste" if mode == "paste" else "keys"
         self.typed_any = False
         self.pasted = 0  # phrases that went in by paste
+        self._window, self._clock = window, clock
+        self._phrases: list[tuple[int | None, int, float]] = []  # window, characters, when
 
     def reset(self) -> None:
         self.typed_any = False
@@ -78,21 +92,39 @@ class VoiceTyper:
                 self.pasted += int(done)
             if done:
                 self.typed_any = True
+                self._phrases.append((self._window(), len(phrase), self._clock()))
                 return True
         logger.warning("Voice typing: the phrase could not be typed or pasted")
         return False
 
-    def send(self) -> None:
-        self._send(key_combo(VK_RETURN))
-        self.typed_any = False
+    def undo(self) -> bool:
+        """Backspaces the last dictated phrase. False when there is none, it is old, or another
+        window has focus now: then Backspace would delete something else."""
+        if not self._phrases:
+            return False
+        window, length, when = self._phrases[-1]
+        if window != self._window() or self._clock() - when > UNDO_WITHIN_S:
+            self._phrases.clear()
+            return False
+        if self._send(key_combo(VK_BACK) * length) is False:
+            return False
+        self._phrases.pop()
+        self.typed_any = bool(self._phrases)
+        return True
 
-    def new_line(self) -> None:
-        self._send(key_combo(VK_SHIFT, VK_RETURN))
-        self.typed_any = False
+    def send(self) -> bool:
+        return self._key(key_combo(VK_RETURN))
 
-    def clear(self) -> None:
-        self._send(key_combo(VK_CONTROL, ord("A")) + key_combo(VK_DELETE))
+    def new_line(self) -> bool:
+        return self._key(key_combo(VK_SHIFT, VK_RETURN))
+
+    def clear(self) -> bool:
+        return self._key(key_combo(VK_CONTROL, ord("A")) + key_combo(VK_DELETE))
+
+    def _key(self, events: list[Event]) -> bool:
         self.typed_any = False
+        self._phrases.clear()
+        return self._send(events) is not False
 
 
 def send_input(events: list[Event]) -> bool:
