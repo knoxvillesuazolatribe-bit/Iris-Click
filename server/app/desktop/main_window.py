@@ -12,8 +12,10 @@ from app.desktop import appbar
 from app.desktop.display import make_tool_window, toplevel_hwnd
 from app.desktop.system_tray import (
     CALIBRATE_HERE,
+    MIC,
     CYCLE_EDGE,
     BACK,
+    DICTATE,
     FORWARD,
     HOME,
     KEYBOARD,
@@ -24,7 +26,11 @@ from app.desktop.system_tray import (
     RECENTER,
     TOGGLE_PREVIEW,
     TOGGLE_VOICE,
+    VOICE,
+    VOICE_CLEAR,
+    VOICE_SEND,
 )
+from app.desktop.voice_cheatsheet import VoiceCheatSheet
 
 BACKGROUND = "#0F1B2D"
 PANEL = "#1B2B45"
@@ -39,10 +45,31 @@ STATUS_COLOURS = {"tracking": SUCCESS, "paused": WARNING, "problem": ERROR}
 FONT = ("Segoe UI", 12, "bold")
 TOP_MARGIN_PX = 8
 DRAG_START_PX = 6  # the bar only counts as dragged (and gives back its strip) after this much movement
-STATUS_CHARS = 34
-STATUS_WRAP_PX = 300
+STATUS_CHARS = 29  # keeps the first row within 1366 px
+STATUS_WRAP_PX = 250
+# Voice badge, shown in the status area: green valid, red invalid, amber while typing.
+BADGE_MS = 4000
+BADGE_CHARS = 56  # two lines of the status area
+BADGE_COLOURS = {"valid": SUCCESS, "invalid": ERROR, "typing": WARNING, "info": PRIMARY}
+# Fixed widths (characters), so a button never moves under the user's gaze when its text changes.
+VOICE_CHARS, DICTATE_CHARS, MIC_CHARS = 14, 10, 9
+
+
+def fit_badge(text: str, limit: int = BADGE_CHARS) -> str:
+    """Shortens the quoted words from the left (the newest stay), keeping the label and outcome."""
+    if len(text) <= limit:
+        return text
+    start, end = text.find("“"), text.rfind("”")
+    if 0 <= start < end:
+        room = limit - (len(text) - (end - start - 1)) - 1
+        if room > 0:
+            return text[:start + 1] + "…" + text[end - room:end] + text[end:]
+    return text[:limit - 1] + "…"
 # A stray wink can land on Quit by accident; require a second press in time.
 QUIT_CONFIRM_MS = 4000
+# A button said aloud lights up like a press, so people see the voice and the button are the same.
+FLASH_MS = 450
+GUIDE_BUTTON = "voice_guide"  # the "? Voice Guide" button (as app/voice/commands.GUIDE)
 
 
 class ControlBar:
@@ -50,6 +77,11 @@ class ControlBar:
         self._commands = commands
         self._quit_armed_job = None
         self._last_state = None
+        self._badge_job = None
+        self._status_text = "starting"
+        self._by_command: dict[str, tk.Button] = {}   # command id -> its button (for flash)
+        self._rest: dict[tk.Button, tuple[str, str]] = {}  # each button's colours when not lit
+        self._flash_jobs: dict[tk.Button, str] = {}
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -64,12 +96,14 @@ class ControlBar:
         self._dot = tk.Label(frame, text="●", font=("Segoe UI", 16), bg=BACKGROUND, fg=SECONDARY)
         self._dot.pack(side="left", padx=(6, 2))
         self._status = tk.Label(frame, text="starting", font=("Segoe UI", 11), bg=BACKGROUND,
-                                fg=SECONDARY, width=STATUS_CHARS, anchor="w",
+                                fg=SECONDARY, width=STATUS_CHARS, height=2, anchor="w",
                                 justify="left", wraplength=STATUS_WRAP_PX)
         self._status.pack(side="left", padx=(0, 8))
 
         self._pause = self._button(frame, "Pause", PAUSE)
-        self._voice = self._button(frame, "Voice: on", TOGGLE_VOICE)
+        # Panel revision: the voice mode. The Mic button (second row) is coloured while the
+        # microphone is on (RA 10173: the user always sees when IrisClick can hear).
+        self._voice = self._button(frame, "Voice: Off", VOICE, width=VOICE_CHARS)
         self._camera = self._button(frame, "Camera: on", TOGGLE_PREVIEW)
         self._edge = self._button(frame, "Edge: medium", CYCLE_EDGE)
         self._recenter = self._button(frame, "Re-centre", RECENTER)
@@ -83,6 +117,13 @@ class ControlBar:
         self._button(self._extra_row, "Forward", FORWARD)  # Phase 6: Alt+Right
         self._button(self._extra_row, "Next Tab", NEXT_TAB)  # Phase 6: Ctrl+Tab
         self._button(self._extra_row, "Keyboard", KEYBOARD)  # Phase 9: on-screen keyboard
+        # Panel revision: voice quick actions.
+        self._mic = self._button(self._extra_row, "Mic: Muted", MIC, width=MIC_CHARS)
+        self._dictate = self._button(self._extra_row, "Dictate: Off", DICTATE, width=DICTATE_CHARS)
+        self._button(self._extra_row, "Send / Enter", VOICE_SEND)
+        self._button(self._extra_row, "Clear Text", VOICE_CLEAR)
+        self._by_command[GUIDE_BUTTON] = self._button(self._extra_row, "? Voice Guide", None,
+                                                      command=lambda: self.guide.toggle())
         self._quit = self._button(frame, "Quit", None, command=self._quit_pressed)
         self._extra_row.pack(in_=frame, side="left", before=self._quit)
 
@@ -102,18 +143,48 @@ class ControlBar:
         x = max(0, (screen_w - self.win.winfo_reqwidth()) // 2)
         self.win.geometry(f"+{x}+{TOP_MARGIN_PX}")
         make_tool_window(self.win)
+        self.guide = VoiceCheatSheet(
+            self.win, {"background": BACKGROUND, "panel": PANEL, "text": TEXT, "secondary": SECONDARY,
+                       "primary": PRIMARY}, FONT, lambda: commands.put(TOGGLE_VOICE))
         # Like the taskbar: maximised windows start below the bar, so address bars stay reachable.
         self._strip = appbar.reserve_top(toplevel_hwnd(self.win), screen_w, self._strip_height())
 
-    def _button(self, parent, text, command_name, command=None):
+    def _button(self, parent, text, command_name, command=None, width=0):
         button = tk.Button(
             parent, text=text, font=FONT, bg=PANEL, fg=TEXT, activebackground=PRIMARY,
             activeforeground=BACKGROUND, relief="flat", padx=14, pady=8, bd=0,
-            highlightthickness=0, cursor="hand2",
+            highlightthickness=0, cursor="hand2", takefocus=0, width=width,
             command=command or (lambda: self._commands.put(command_name)),
         )
         button.pack(side="left", padx=3)
+        if command_name:
+            self._by_command[command_name] = button
         return button
+
+    def _paint(self, button: tk.Button, text: str, bg: str, fg: str) -> None:
+        """A button's state colours; while it is lit by a spoken command they apply when the light ends."""
+        self._rest[button] = (bg, fg)
+        if button in self._flash_jobs:
+            button.configure(text=text)
+        else:
+            button.configure(text=text, bg=bg, fg=fg)
+
+    def flash(self, command_name: str) -> None:
+        """Lights the button for ``command_name`` briefly, as if it had been pressed."""
+        button = self._by_command.get(command_name)
+        if button is None:
+            return
+        if button in self._flash_jobs:
+            self.win.after_cancel(self._flash_jobs[button])
+        else:
+            self._rest.setdefault(button, (button.cget("bg"), button.cget("fg")))
+        button.configure(bg=TEXT, fg=BACKGROUND)
+        self._flash_jobs[button] = self.win.after(FLASH_MS, lambda: self._end_flash(button))
+
+    def _end_flash(self, button: tk.Button) -> None:
+        self._flash_jobs.pop(button, None)
+        bg, fg = self._rest.get(button, (PANEL, TEXT))
+        button.configure(bg=bg, fg=fg)
 
     def _quit_pressed(self):
         if self._quit_armed_job is not None:
@@ -160,12 +231,41 @@ class ControlBar:
         if state == self._last_state:
             return
         self._last_state = state
-        self._voice.configure(text=f"Voice: {'on' if voice_enabled else 'off'}")
-        self._status.configure(text=status)
+        self.guide.set_guidance(voice_enabled)
+        if status != self._status_text and kind != "tracking":
+            self._end_badge()  # "Paused" and problems are never hidden behind a voice badge
+        self._status_text = status
+        if self._badge_job is None:
+            self._status.configure(text=status)
         self._dot.configure(fg=STATUS_COLOURS[kind])
-        self._pause.configure(text="Resume" if paused else "Pause",
-                              bg=SUCCESS if paused else PANEL,
-                              fg=BACKGROUND if paused else TEXT)
+        self._paint(self._pause, "Resume" if paused else "Pause",
+                    SUCCESS if paused else PANEL, BACKGROUND if paused else TEXT)
+
+    def set_voice(self, state: str):
+        """Muted (Voice: Off, grey), Standby (blue text), Command (blue) or Dictating (amber)."""
+        typing = state == "dictating"
+        mode, colour, text = {"muted": ("Off", PANEL, TEXT), "standby": ("Standby", PANEL, PRIMARY),
+                              "command": ("Command", PRIMARY, BACKGROUND),
+                              "dictating": ("Dictating", WARNING, BACKGROUND)}[state]
+        self._paint(self._voice, f"Voice: {mode}", colour, text)
+        muted = state == "muted"
+        self._paint(self._mic, "Mic: Muted" if muted else "Mic: On", PANEL if muted else SUCCESS,
+                    TEXT if muted else BACKGROUND)
+        self._paint(self._dictate, f"Dictate: {'On' if typing else 'Off'}",
+                    WARNING if typing else PANEL, BACKGROUND if typing else TEXT)
+
+    def set_badge(self, text: str, kind: str):
+        """kind: "valid", "invalid", "typing" or "info". Shown in the status area for a few seconds."""
+        if self._badge_job is not None:
+            self.win.after_cancel(self._badge_job)
+        self._status.configure(text=fit_badge(text), bg=BADGE_COLOURS[kind], fg=BACKGROUND)
+        self._badge_job = self.win.after(BADGE_MS, self._end_badge)
+
+    def _end_badge(self):
+        if self._badge_job is not None:
+            self.win.after_cancel(self._badge_job)
+            self._badge_job = None
+        self._status.configure(text=self._status_text, bg=BACKGROUND, fg=SECONDARY)
 
     def set_preview(self, enabled: bool):
         self._camera.configure(text=f"Camera: {'on' if enabled else 'off'}")
@@ -174,6 +274,5 @@ class ControlBar:
         self._edge.configure(text=f"Edge: {level}")
 
     def set_recentering(self, active: bool):
-        self._recenter.configure(text="Cancel re-centre" if active else "Re-centre",
-                                 bg=WARNING if active else PANEL,
-                                 fg=BACKGROUND if active else TEXT)
+        self._paint(self._recenter, "Cancel re-centre" if active else "Re-centre",
+                    WARNING if active else PANEL, BACKGROUND if active else TEXT)

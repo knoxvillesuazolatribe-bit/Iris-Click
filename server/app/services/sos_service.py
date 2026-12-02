@@ -14,7 +14,7 @@ from app.accounts import mobiles
 from app.config import get_settings
 from app.models.sos import SOS_FAILED, SOS_PENDING, SOS_SENT, SosContact, SosHistory
 from app.models.timestamps import as_utc, utc_now
-from app.models.user import User
+from app.models.user import ROLE_ADMIN, STATUS_ACTIVE, User
 from app.services import system_settings_service
 from app.services.sos_delivery import AccountsSms, EmailSender
 from app.services.sos_dispatcher import CHANNEL_EMAIL, CHANNEL_SMS, dispatcher
@@ -30,6 +30,7 @@ DUPLICATE_WINDOW = timedelta(seconds=60)
 STALE_PENDING = timedelta(minutes=5)
 STOPPED_BY_RESTART = "Not sent: retrying stopped because the IrisClick server restarted."
 NO_CONTACTS = "No emergency contacts yet. Ask a caregiver to add them first."
+ADMIN_RELATIONSHIP = "IrisClick administrator"
 
 
 class SosError(Exception):
@@ -37,6 +38,18 @@ class SosError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+
+
+# --- Administrators ----------------------------------------------------------
+
+def admins_to_alert(db: Session, user: User, contacts: list[SosContact] | None = None) -> list[User]:
+    """Every active admin is alerted by email too, except one already a contact (same email) and
+    the person themself. Admins have no phone number on file, so it is always an email."""
+    contacts = list_contacts(db, user) if contacts is None else contacts
+    taken = {(c.email_address or "").strip().lower() for c in contacts}
+    admins = db.scalars(select(User).where(User.role == ROLE_ADMIN, User.status == STATUS_ACTIVE,
+                                           User.email.is_not(None)).order_by(User.full_name))
+    return [a for a in admins if a.user_id != user.user_id and a.email.strip().lower() not in taken]
 
 
 # --- Contacts ----------------------------------------------------------------
@@ -134,7 +147,9 @@ def build_message(user: User, location: str | None, when: datetime, app_name: st
 # --- Activation --------------------------------------------------------------
 
 def overview(db: Session, user: User) -> dict:
-    return {"contacts": list_contacts(db, user), "location_text": location_text(user),
+    contacts = list_contacts(db, user)
+    return {"contacts": contacts, "location_text": location_text(user),
+            "admins": [{"name": a.full_name, "email": a.email} for a in admins_to_alert(db, user, contacts)],
             "email_configured": EmailSender(get_settings()).configured(),
             "sms_configured": AccountsSms().configured()}
 
@@ -161,7 +176,8 @@ def activate(db: Session, user: User, activation_id: str) -> str:
         return recent
 
     contacts = list_contacts(db, user)
-    if not contacts:
+    admins = admins_to_alert(db, user, contacts)
+    if not contacts and not admins:
         raise SosError(409, NO_CONTACTS)
     now = utc_now()
     location = location_text(user)
@@ -177,11 +193,17 @@ def activate(db: Session, user: User, activation_id: str) -> str:
                 recipient=contact.email_address if channel == CHANNEL_EMAIL else contact.contact_number,
                 message_sent=message if channel == CHANNEL_EMAIL else sms_message,
                 location_text=location, status=SOS_PENDING, date_sent=now))
+    for admin in admins:  # the administrators are always told too (by email)
+        rows.append(SosHistory(
+            user_id=user.user_id, contact_id=None, activation_id=activation_id, channel=CHANNEL_EMAIL,
+            recipient=admin.email, message_sent=message, location_text=location, status=SOS_PENDING,
+            date_sent=now))
     db.add_all(rows)
     db.flush()
     row_ids = [r.sos_id for r in rows]
     log_activity("sos_activated",
-                 f"{user.full_name} activated SOS: alerting {len(contacts)} contact(s), {len(rows)} alert(s)",
+                 f"{user.full_name} activated SOS: alerting {len(contacts)} contact(s) and {len(admins)} admin(s), "
+                 f"{len(rows)} alert(s)",
                  user.user_id, session=db)
     db.commit()
     dispatcher.submit(activation_id, row_ids, user.user_id, user.full_name)
@@ -236,12 +258,15 @@ def activation_view(db: Session, user: User, activation_id: str) -> dict:
         db.commit()
 
     contacts = {c.contact_id: c for c in list_contacts(db, user)}
+    admin_names = {(a.email or "").lower(): a.full_name for a in db.scalars(
+        select(User).where(User.role == ROLE_ADMIN, User.email.is_not(None)))}
     alerts = []
     for row in rows:
         contact = contacts.get(row.contact_id)
+        admin = admin_names.get((row.recipient or "").lower()) if row.contact_id is None else None
         alerts.append(AlertStatus(
-            contact_name=contact.contact_name if contact else (row.recipient or "Removed contact"),
-            relationship=contact.relationship if contact else None,
+            contact_name=contact.contact_name if contact else admin or row.recipient or "Removed contact",
+            relationship=contact.relationship if contact else ADMIN_RELATIONSHIP if admin else None,
             channel=row.channel or CHANNEL_EMAIL, recipient=row.recipient, status=row.status,
             detail=row.error_detail))
     return {
@@ -250,8 +275,9 @@ def activation_view(db: Session, user: User, activation_id: str) -> dict:
         "location_text": rows[0].location_text,
         "total": len(rows),
         # A contact counts as notified when at least one of their alerts (text or email) was sent.
-        "contacts_total": len({r.contact_id for r in rows}),
-        "contacts_notified": len({r.contact_id for r in rows if r.status == SOS_SENT}),
+        # Admins (and removed contacts) have no contact id: each counts once by address.
+        "contacts_total": len({r.contact_id or r.recipient for r in rows}),
+        "contacts_notified": len({r.contact_id or r.recipient for r in rows if r.status == SOS_SENT}),
         "sent": sum(r.status == SOS_SENT for r in rows),
         "failed": sum(r.status == SOS_FAILED for r in rows),
         "pending": sum(r.status == SOS_PENDING for r in rows),

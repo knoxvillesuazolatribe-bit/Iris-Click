@@ -7,6 +7,7 @@ created it, so one daemon thread owns the engine and speaks queued lines.
 import logging
 import queue
 import threading
+import time
 
 logger = logging.getLogger("irisclick.voice")
 
@@ -32,8 +33,13 @@ def _prepare_natural_voice() -> None:
         pass
 
 
+# A heard phrase is delivered a moment after it ends: guidance still counts as playing this long (s).
+ECHO_S = 1.2
+
+
 class Speaker:
     def __init__(self):
+        self._busy, self._ended = False, float("-inf")
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="voice", daemon=True)
         self.available = True
@@ -42,10 +48,16 @@ class Speaker:
         self._thread.start()
         _prepare_natural_voice()  # clearer TTS hook: prepares guidance lines in the background
 
+    def playing(self) -> bool:
+        """Guidance is being spoken, or was a moment ago: voice commands must not listen to it."""
+        return self._busy or time.monotonic() - self._ended < ECHO_S
+
     def say(self, text: str):
         # Only the newest instruction matters; drop anything not yet spoken.
         while not self._lines.empty():
             self._lines.get_nowait()
+        if self.available:  # playing() from now, not only once the thread starts: no gap for the mic
+            self._busy = True
         self._lines.put(text)
 
     def stop(self):
@@ -60,17 +72,20 @@ class Speaker:
             engine = pyttsx3.init()
             engine.setProperty("rate", WORDS_PER_MINUTE)
         except Exception as exc:
-            self.available = False
+            self.available, self._busy = False, False
             logger.warning("Voice guidance unavailable: %s", exc)
             return
         while (line := self._lines.get()) is not None:
-            if _natural_voice(line):  # clearer TTS hook: saved natural voice, else pyttsx3 below
-                continue
+            self._busy = True
             try:
+                if _natural_voice(line):  # clearer TTS hook: saved natural voice, else pyttsx3 below
+                    continue
                 engine.say(line)
                 engine.runAndWait()
             except Exception as exc:
                 logger.warning("Voice line failed: %s", exc)
+            finally:
+                self._busy, self._ended = False, time.monotonic()
 
 
 class VoiceGuide:

@@ -10,6 +10,7 @@ from app.api.routes import desktop_link, desktop_tracking
 from app.config import get_settings
 from app.models.calibration_record import CalibrationRecord
 from app.schemas.tracking import WorkerStatusRead
+from app.services import active_user
 
 from tests.auth.conftest import make_user  # noqa: F401  (fixture)
 
@@ -42,6 +43,8 @@ def desktop(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop_tracking, "get_tracking_service", lambda: tracking)
     monkeypatch.setattr(desktop_link, "session_path", tmp_path / "desktop_session.json")
     monkeypatch.setattr(desktop_tracking, "PUSH_EVERY_S", 0.01)
+    monkeypatch.setattr(desktop_link, "cloud_url", lambda: "https://irisclick.example.app")
+    active_user.use_path(tmp_path / "active_user.json")
     app = FastAPI()
     app.include_router(desktop_tracking.router, prefix="/api")
     return TestClient(app), tracking, tmp_path / "profiles"
@@ -65,6 +68,26 @@ def test_needs_a_linked_user_whose_details_have_arrived(desktop, make_user):
     assert client.get("/api/desktop/tracking").json()["detail"] == desktop_tracking.NOT_LINKED
     link(999999)  # linked, but the sync has not copied this user yet
     assert client.get("/api/desktop/tracking").json()["detail"] == desktop_tracking.NOT_READY
+
+
+def test_linked_to_the_website_the_picked_name_is_not_used(desktop, make_user):
+    client, _, _ = desktop
+    active_user.set_user_id(make_user("Ana Cruz"))  # website mode: only the link counts
+    assert client.get("/api/desktop/tracking").json()["detail"] == desktop_tracking.NOT_LINKED
+
+
+def test_local_mode_uses_the_person_picked_on_this_computer(desktop, make_user, test_database, monkeypatch):
+    client, tracking, profiles = desktop
+    monkeypatch.setattr(desktop_link, "cloud_url", lambda: "")  # no website link (run-local)
+    assert client.get("/api/desktop/tracking").json()["detail"] == desktop_tracking.NOT_LINKED
+    ana = make_user("Ana Cruz")
+    calibrate(test_database, ana, profiles)
+    active_user.set_user_id(ana)
+    assert client.post("/api/desktop/tracking/start").json()["state"] == "active"
+    assert tracking.started == ["20261107T085500"]
+    ben = make_user("Ben Reyes")
+    link(ben)  # a saved website link still wins
+    assert client.get("/api/desktop/tracking").json()["running_profile_is_mine"] is False
 
 
 def test_without_a_calibration_start_says_calibrate(desktop, make_user):
@@ -107,6 +130,7 @@ def test_the_real_pc_server_serves_tracking_to_allowed_websites_only(monkeypatch
     settings = get_settings().model_copy(update={"cors_origins": [site]})
     monkeypatch.setattr(main, "get_settings", lambda: settings)
     monkeypatch.setattr(desktop_link, "session_path", tmp_path / "none.json")
+    active_user.use_path(tmp_path / "active_user.json")
     c = TestClient(main.create_app())
     assert c.get("/api/desktop/tracking", headers={"Origin": site}).json()["detail"] == desktop_tracking.NOT_LINKED
     assert c.get("/api/desktop/tracking", headers={"Origin": "https://evil.example.com"}).status_code == 403

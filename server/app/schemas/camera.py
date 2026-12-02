@@ -21,3 +21,7 @@ class DeviceSettings(BaseModel):
     camera_index: int = Field(default=0, ge=0)
     # None: use Settings.edge_sensitivity.
     edge_sensitivity: Literal["off", "low", "medium", "high"] | None = None
+    # PWD comfort (Settings, "Voice comfort"): soft chimes for voice events, and how long a pause
+    # ends dictated speech ("patient": for people who speak slowly or pause to breathe).
+    voice_chimes: bool = True
+    voice_pacing: Literal["normal", "patient"] = "normal"

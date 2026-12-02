@@ -42,7 +42,7 @@ export function AccessibilityFields({ draft, set }: AccessibilityFieldsProps) {
           format={(v) => BLINK_LABELS[v - 1]} onChange={(v) => set('blink_sensitivity', v)} />
       </SettingRow>
 
-      <SettingRow title="Edge scroll" description="Look at the top or bottom edge of the screen to scroll.">
+      <SettingRow title="Edge scroll" description="Look at the top or bottom edge of the screen to scroll. It starts after a short look and goes faster the closer you look to the edge.">
         <OnOff label="Edge scroll" value={draft.edge_scroll_enabled} onChange={(v) => set('edge_scroll_enabled', v)} />
       </SettingRow>
 
