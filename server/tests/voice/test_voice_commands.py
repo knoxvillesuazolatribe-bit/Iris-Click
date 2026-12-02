@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.voice import commands as cmd
-from app.voice import shortcuts
+from app.voice import installed_apps, shortcuts
 from app.voice.controller import TYPING_IDLE_S, VoiceController
 from app.voice.recognizer import Heard, choose_microphone
 from app.voice.typing import VK_CONTROL, VK_DELETE, VK_RETURN, VK_SHIFT, VoiceTyper, text_events
@@ -24,6 +24,7 @@ EVIL = "https://evil.example.com"
 def shortcut_file(tmp_path, monkeypatch):
     path = tmp_path / "voice_shortcuts.json"
     monkeypatch.setattr(shortcuts, "SHORTCUTS_PATH", path)
+    monkeypatch.setattr(installed_apps, "installed", dict)  # never this computer's own apps
     return path
 
 
@@ -50,10 +51,10 @@ def test_built_in_sites(spoken, site, shortcut_file):
 
 @pytest.mark.parametrize("spoken,reason", [
     ("", "No speech heard"), ("   ", "No speech heard"), ("!!!", "No speech heard"),
-    ("Go to Netflix", 'No website or app called "netflix"'),
+    ("Go to Blorptv", 'Could not find app or site "blorptv". Say "Search it"'),
     ("what is the weather", "Unrecognized command"),
-    ("send", 'Say "Start typing" first'),
-    ("go to javascript:alert(1)", 'No website or app called "javascript alert 1"'),
+    ("new line", 'Say "Start typing" first'),
+    ("go to javascript:alert(1)", 'Could not find app or site "javascript alert 1". Say "Search it"'),
 ])
 def test_invalid_input_is_rejected_with_a_reason(spoken, reason, shortcut_file):
     result = cmd.classify(spoken, 0.9, False, names(shortcut_file))
@@ -89,7 +90,7 @@ def test_go_to_facebook_while_typing_is_typed_not_opened():
 def test_dictation_rejects_noise_and_strips_control_characters():
     assert cmd.classify("...", typing=True).kind == cmd.INVALID
     assert cmd.classify("hello\x00 there\x1b", typing=True).text == "hello there"
-    assert len(cmd.classify("a" * 900, typing=True).text) == cmd.MAX_DICTATION_CHARS
+    assert len(cmd.classify("a" * 2900, typing=True).text) == cmd.MAX_DICTATION_CHARS
 
 
 def test_command_phrases_include_go_to_for_every_name():
@@ -165,6 +166,9 @@ class FakeRecognizer:
     def stop(self):
         self.started = False
 
+    def set_awake(self, awake):
+        self.awake = awake
+
     def set_typing(self, typing):
         self.typing = typing
 
@@ -175,7 +179,7 @@ def voice(shortcut_file):
     clock = {"t": 0.0}
     controller = VoiceController(
         feedback=lambda text, ok: log["feedback"].append((text, ok)),
-        on_state=lambda listening, typing: log["state"].append((listening, typing)),
+        on_state=log["state"].append,
         open_url=log["urls"].append, open_app=log["apps"].append,
         typer=VoiceTyper(send_events=log["keys"].append),
         directory=lambda: shortcuts.directory(shortcut_file),
@@ -183,6 +187,7 @@ def voice(shortcut_file):
         badge=lambda text, kind: log["badge"].append((text, kind)),
         click=lambda: log["clicks"].append(1) or True,
         scroll=lambda direction: log["scrolls"].append(direction) or True)
+    controller.mic_pressed()  # the microphone is open, on standby; toggle() makes it active
     return controller, log, clock
 
 
@@ -191,14 +196,14 @@ def say(controller, text, confidence=0.9):
     controller.process_pending()
 
 
-def test_mic_is_off_until_turned_on_and_shows_its_state(voice):
+def test_voice_is_on_standby_until_turned_on_and_shows_its_state(voice):
     controller, log, _ = voice
     say(controller, "go to facebook")
-    assert log["urls"] == []  # heard while off: ignored
-    assert controller.toggle() is True and controller._recognizer.started
-    assert log["state"][-1] == (True, False)
-    assert controller.toggle() is False and not controller._recognizer.started
-    assert log["state"][-1] == (False, False)
+    assert log["urls"] == [] and log["state"][-1] == "standby"  # heard on standby: ignored
+    assert controller.toggle() is True and controller._recognizer.awake
+    assert log["state"][-1] == "command"
+    assert controller.toggle() is False and not controller._recognizer.awake
+    assert log["state"][-1] == "standby" and controller._recognizer.started
 
 
 def test_go_to_facebook_opens_facebook_with_green_feedback(voice):
@@ -212,11 +217,11 @@ def test_go_to_facebook_opens_facebook_with_green_feedback(voice):
 def test_unrecognized_speech_does_nothing_and_shows_red_feedback(voice):
     controller, log, _ = voice
     controller.toggle()
-    for spoken in ("go to netflix", "what is the weather", "", "go to facebook"):
+    for spoken in ("go to blorptv", "what is the weather", "", "go to facebook"):
         say(controller, spoken, confidence=0.9 if spoken != "go to facebook" else 0.1)
     assert log["urls"] == [] and log["apps"] == [] and log["keys"] == []
-    assert all(ok is False for _, ok in log["feedback"][1:])
-    assert all(text.startswith("\u2716 Unrecognized / invalid input") for text, _ in log["feedback"][1:])
+    assert all(ok is False for _, ok in log["feedback"][2:])
+    assert all(text.startswith("\u2716 Unrecognized / invalid input") for text, _ in log["feedback"][2:])
 
 
 def test_start_typing_dictation_send_and_stop(voice):
@@ -230,7 +235,7 @@ def test_start_typing_dictation_send_and_stop(voice):
     typed = "".join(e[1] for batch in log["keys"] for e in batch if e[0] == "char")
     assert typed == "Hi I'm Knoxville"
     assert ("key", VK_RETURN, False) in log["keys"][-1]
-    assert not controller.typing and log["state"][-1] == (True, False)
+    assert not controller.typing and log["state"][-1] == "command"
 
 
 def test_voice_typing_switches_itself_off_after_a_quiet_minute(voice):
@@ -259,7 +264,7 @@ def test_a_recogniser_error_turns_the_mic_off(voice):
     controller.toggle()
     controller._recognizer.on_error("No microphone was found.")
     controller.process_pending()
-    assert not controller.listening
+    assert not controller.listening and controller.state == "muted"
     assert log["feedback"][-1] == ("\u2716 No microphone was found.", False)
 
 
@@ -299,7 +304,7 @@ def client(monkeypatch, shortcut_file):
 def test_voice_check_route_classifies_like_the_microphone(client):
     ok = client.post("/api/desktop/voice-check", json={"text": "Go to Facebook"}, headers={"Origin": SITE}).json()
     assert ok["valid"] and ok["kind"] == "navigate"
-    bad = client.post("/api/desktop/voice-check", json={"text": "Go to Netflix"}, headers={"Origin": SITE}).json()
+    bad = client.post("/api/desktop/voice-check", json={"text": "Go to Blorptv"}, headers={"Origin": SITE}).json()
     assert not bad["valid"] and bad["kind"] == "invalid"
     typed = client.post("/api/desktop/voice-check", json={"text": "Hi I'm Knoxville", "typing": True},
                         headers={"Origin": SITE}).json()
@@ -336,7 +341,7 @@ def test_dictation_preview_shows_the_words_while_still_speaking(voice):
     for words in ("hi", "hi I'm", "hi I'm Knox"):  # SAPI hypotheses, all in one tick
         controller._recognizer.on_partial(words)
     controller.process_pending()
-    assert log["badge"][-1] == ("\u270e Typing: \u201chi I'm Knox\u2026\u201d", "typing")  # only the latest
+    assert log["badge"][-1] == ("\u270e Dictating: \u201chi I'm Knox\u2026\u201d", "typing")  # only the latest
     assert log["keys"] == []                                                # nothing typed yet
     clock["t"] += 1.0
     say(controller, "Hi I'm Knoxville")                                     # the final words
@@ -432,10 +437,10 @@ def test_pasted_text_is_kept_out_of_clipboard_history():
     assert "CanUploadToCloudClipboard" in voice_typing.PRIVATE_FORMATS
 
 
-def test_recogniser_ends_dictated_sentences_sooner_and_pumps_often():
+def test_recogniser_ends_dictated_sentences_soon_and_pumps_often():
     from app.voice import recognizer
 
-    assert recognizer.DICTATION_END_MS < 500        # Windows' default
+    assert recognizer.DICTATION_END_MS == 300  # below Windows' 500: the least delay
     assert recognizer.PUMP_EVERY_S <= 0.02
 
 
@@ -500,20 +505,21 @@ def test_dictate_button_opens_the_microphone_and_stops_only_the_typing(voice):
     controller, log, _ = voice
     assert controller.toggle_dictation() is True
     assert controller._recognizer.started and controller._recognizer.typing
-    assert log["state"][-1] == (True, True)
+    assert log["state"][-1] == "dictating"
     assert controller.toggle_dictation() is False
-    assert log["state"][-1] == (True, False)       # still listening for commands
+    assert log["state"][-1] == "command"       # still listening for commands
 
 
-def test_voice_button_off_while_dictating_closes_the_microphone(voice):
+def test_mic_button_while_dictating_closes_the_microphone(voice):
     controller, log, _ = voice
     controller.toggle_dictation()
-    controller.toggle()
-    assert not controller._recognizer.started and log["state"][-1] == (False, False)
+    controller.mic_pressed()
+    assert not controller._recognizer.started and log["state"][-1] == "muted"
 
 
 def test_send_button_presses_enter_with_the_microphone_off(voice):
     controller, log, _ = voice
+    controller.mic_pressed()
     controller.send_pressed()
     assert log["keys"] == [[("key", VK_RETURN, False), ("key", VK_RETURN, True)]]
     assert not controller.listening
@@ -594,10 +600,13 @@ def test_unsure_short_commands_are_not_boosted(text, kept):
 
 
 def test_every_command_in_the_voice_guide_is_valid():
-    from app.desktop.voice_cheatsheet import COMMAND_LINES, TYPING_LINES
+    from app.desktop.voice_cheatsheet import BAR_LINES, COMMAND_LINES, STANDBY_LINES, TYPING_LINES
 
-    for lines, typing in ((COMMAND_LINES, False), (TYPING_LINES, True)):
+    from app.desktop.voice_cheatsheet import TAGALOG_LINES
+    tagalog = [((say, ""), typing) for say, typing in TAGALOG_LINES]
+    for lines, typing in ((STANDBY_LINES, False), (COMMAND_LINES, False), (BAR_LINES, False), (TYPING_LINES, True),
+                          *(([line], typing) for line, typing in tagalog)):
         for phrases, _ in lines:
             for phrase in phrases.split(" / "):
-                result = cmd.classify(phrase, typing=typing, known_names={"facebook"})
+                result = cmd.classify(phrase, typing=typing, known_names={"facebook", "notepad", "youtube"})
                 assert result.kind in (cmd.ACTION, cmd.NAVIGATE), phrase

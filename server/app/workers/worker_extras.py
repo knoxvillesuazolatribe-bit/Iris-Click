@@ -8,8 +8,10 @@ import time
 import tkinter as tk
 from collections.abc import Callable
 
-from app.config import Settings
+from app.config import STORAGE_DIR, Settings
+from app.desktop.chimes import Chimes
 from app.desktop.target_assist import tk_button_targets
+from app.schemas.camera import DeviceSettings
 from app.workers.both_blink import IGNORED, BothBlinkRouter
 from app.workers.edge_scroll import WHEEL_DELTA, EdgeScroller, post_wheel
 from app.workers.screenshot_capture import ScreenshotTaker
@@ -19,6 +21,24 @@ from app.voice.controller import VoiceController
 
 
 VOICE_SCROLL_NOTCHES = 4  # one "Scroll down"
+COMFORT_EVERY_S = 2.0  # how often the Settings page's voice comfort choices are read again
+
+
+def comfort_reader(settings: Settings, clock: Callable[[], float] = time.monotonic) -> Callable[[], DeviceSettings]:
+    """This computer's voice comfort choices (chimes, pacing), read again every few seconds so a
+    change on the Settings page applies without restarting."""
+    cache: dict = {"at": float("-inf"), "value": DeviceSettings()}
+
+    def read() -> DeviceSettings:
+        if clock() - cache["at"] >= COMFORT_EVERY_S:
+            from app.services.camera_service import read_device_settings
+            try:
+                cache["value"] = read_device_settings(settings)
+            except Exception:  # noqa: BLE001 - keep the last good choice
+                pass
+            cache["at"] = clock()
+        return cache["value"]
+    return read
 
 
 def widget_rect(widget: tk.Misc) -> tuple[int, int, int, int]:
@@ -52,9 +72,13 @@ class WorkerExtras:
     def __init__(self, root: tk.Misc, control_bar: tk.Misc, settings: Settings,
                  profile_id: str | None, screen_w: int, screen_h: int,
                  announce: Callable[[str, float], None] | None = None,
-                 on_mic_state: Callable[[bool, bool], None] = lambda listening, typing: None,
+                 on_mic_state: Callable[[str], None] = lambda state: None,
                  on_badge: Callable[[str, str], None] = lambda text, kind: None,
-                 click: Callable[[], bool] = lambda: False):
+                 click: Callable[[], bool] = lambda: False,
+                 speaking: Callable[[], bool] = lambda: False,
+                 bar: Callable[[str, object], tuple[bool, str]] | None = None,
+                 flash: Callable[[str], None] = lambda button: None,
+                 read_aloud: Callable[[str], bool] = lambda text: False):
         # The callbacks below capture locals, never self: a cycle back to this object
         # would leave the Tk windows to the garbage collector, which may run on another
         # thread, and Tk aborts when it is torn down off its own thread.
@@ -70,9 +94,16 @@ class WorkerExtras:
                                         exclude=lambda: _no_scroll_areas(control_bar, keyboard),
                                         on_scroll=notes.show_scroll,
                                         top_inset=lambda: control_bar_inset(control_bar, screen_h))
-        # Panel revision: voice commands and voice typing (off until the control bar's Voice button).
+        # PWD comfort: chimes and the patient pause, as chosen on the Settings page.
+        comfort = comfort_reader(settings)
+        chimes = Chimes(STORAGE_DIR / "chimes", enabled=lambda: comfort().voice_chimes)
+        self.chimes = chimes
+        # Panel revision: voice commands and voice typing (muted until the control bar's Mic button).
         self.voice = VoiceController(
             feedback=notes.post_feedback, on_state=on_mic_state, badge=on_badge, click=click,
+            speaking=lambda: speaking() or chimes.playing(),  # never listen to IrisClick's own sounds
+            chime=chimes.play, read_aloud=read_aloud, pacing=lambda: comfort().voice_pacing,
+            flash=flash, **({"bar": bar} if bar else {}),
             scroll=lambda direction: post_wheel(screen_w // 2, screen_h // 2, VOICE_SCROLL_NOTCHES *
                                                 (WHEEL_DELTA if direction == "up" else -WHEEL_DELTA)))
         self.both = BothBlinkRouter(
@@ -90,14 +121,18 @@ class WorkerExtras:
         return self.both.blink(now)
 
     def mic_pressed(self) -> bool:
-        """Voice button: the microphone (and so voice typing) on or off."""
+        """Mic button: the microphone open (standby) or closed."""
+        return self.voice.mic_pressed()
+
+    def voice_pressed(self) -> bool:
+        """Voice button: standby or active."""
         return self.voice.toggle()
 
     def voice_tick(self) -> None:
         self.voice.process_pending()
 
     def stop_voice(self) -> None:
-        if self.voice.listening:
+        if not self.voice.muted:
             self.voice.stop()
 
     def toggle_keyboard(self) -> bool:

@@ -34,6 +34,8 @@ export type SosContactForm = z.infer<typeof sosContactFormSchema>
 
 export const sosOverviewSchema = z.object({
   contacts: z.array(sosContactSchema),
+  // IrisClick administrators: always alerted by email as well
+  admins: z.array(z.object({ name: z.string(), email: z.string() })).default([]),
   location_text: z.string().nullable(),
   email_configured: z.boolean(),
   sms_configured: z.boolean(),

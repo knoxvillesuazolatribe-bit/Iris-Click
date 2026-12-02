@@ -42,7 +42,7 @@ print(json.dumps(result))
 
 ORIGINAL = ["Pause", "Voice: Off", "Camera: on", "Edge: medium", "Re-centre", "Recalibrate"]
 ADDED = ["Home", "Back", "Forward", "Next Tab", "Keyboard",
-         "Dictate: Off", "Send / Enter", "Clear Text", "? Voice Guide"]  # panel revision: voice
+         "Mic: Muted", "Dictate: Off", "Send / Enter", "Clear Text", "? Voice Guide"]  # panel revision: voice
 
 
 @pytest.fixture(scope="module")
@@ -76,12 +76,12 @@ bar.win.update()
 font = tkfont.Font(font=FONT)
 shape = lambda: (bar.win.winfo_reqwidth(), bar.win.winfo_reqheight())
 out = {"shapes": [shape()], "modes": [], "badges": [], "overflow": []}
-for mode in ((True, False), (True, True), (False, False)):
-    bar.set_voice(*mode)
+for mode in ("standby", "command", "dictating", "muted"):
+    bar.set_voice(mode)
     bar.win.update()
     out["shapes"].append(shape())
-    out["modes"].append([bar._voice.cget("text"), bar._voice.cget("bg"), bar._dictate.cget("text")])
-    for b in (bar._voice, bar._dictate):
+    out["modes"].append([bar._voice.cget("text"), bar._voice.cget("bg"), bar._dictate.cget("text"), bar._mic.cget("text"), bar._mic.cget("bg")])
+    for b in (bar._voice, bar._dictate, bar._mic):
         out["overflow"].append(font.measure(b.cget("text")) > b.winfo_width())
 bar.set_state("Tracking", "tracking", False, True)
 long = "\u270e Typing: \u201c" + "word " * 40 + "end\u201d"
@@ -130,10 +130,11 @@ def hud():
 
 
 def test_voice_button_shows_the_mode(hud):
-    primary, warning, panel, *_ = hud["colours"]
-    assert hud["modes"] == [["Voice: Command", primary, "Dictate: Off"],
-                            ["Voice: Dictating", warning, "Dictate: On"],
-                            ["Voice: Off", panel, "Dictate: Off"]]
+    primary, warning, panel, success, *_ = hud["colours"]
+    assert hud["modes"] == [["Voice: Standby", panel, "Dictate: Off", "Mic: On", success],
+                            ["Voice: Command", primary, "Dictate: Off", "Mic: On", success],
+                            ["Voice: Dictating", warning, "Dictate: On", "Mic: On", success],
+                            ["Voice: Off", panel, "Dictate: Off", "Mic: Muted", panel]]
 
 
 def test_status_badges_are_coloured_and_keep_the_newest_words(hud):
@@ -156,7 +157,7 @@ def test_the_bar_never_changes_size_and_text_fits(hud):
 
 
 def test_buttons_queue_their_commands_and_never_take_focus(hud):
-    assert {"mic", "dictate", "voice_send", "voice_clear"} <= set(hud["commands"])
+    assert {"mic", "voice", "dictate", "voice_send", "voice_clear"} <= set(hud["commands"])
     assert hud["takefocus"] == ["0"]
     assert hud["noactivate"] == [True, True]
     assert hud["front_kept"] is True  # pressing every button, with the guide opening

@@ -10,18 +10,50 @@ from collections.abc import Callable
 from app.desktop.display import make_tool_window
 
 # (what to say, what it does). Each line is checked against commands.classify in the tests.
+STANDBY_LINES = [
+    ("Voice command on / Open voice command", "starts listening for commands"),
+]
 COMMAND_LINES = [
-    ("Go to Facebook", "opens a website or app (also Messenger, YouTube)"),
+    ("Open Facebook", "opens a website (also Gmail, Canva, YouTube...)"),
+    ("Open Notepad", "starts an app on this computer"),
+    ("Go to reddit dot com", "opens a web address"),
+    ("Search for water cycle", "searches Google"),
     ("Scroll up / Scroll down", "scrolls the page"),
     ("Click", "clicks where the cursor is"),
-    ("Start typing", "types what you say into the text box"),
+    ("Type / Dictate on", "types what you say into the text box"),
+    ("Voice command off / Close voice command", "back to standby (also while dictating)"),
+]
+# The control bar said aloud (in Voice: Command): the same as pressing the button, which lights up.
+BAR_LINES = [
+    ("Pause tracking / Resume tracking", ""),
+    ("Camera on / Camera off", ""),
+    ("Edge low / Edge medium", ""),
+    ("Edge high / Edge off", ""),
+    ("Recenter / Recalibrate", ""),
+    ("Calibrate / Go home", ""),
+    ("Go back / Go forward", ""),
+    ("Next tab / Open keyboard", ""),
+    ("Close keyboard / Mic off", ""),
+    ("Send / Clear text", ""),
+    ("Voice guide / Close voice guide", ""),
+]
+# Tagalog (said in Voice: Command unless marked as while dictating). Heard by the English recogniser,
+# so they are longer phrases that do not occur in everyday talk.
+TAGALOG_LINES = [
+    ("Buksan ang voice command / Patayin ang voice command", False),
+    ("Buksan ang Facebook / Pumunta sa YouTube", False),
+    ("Mag-type / Magsulat", False),
+    ("Mag-scroll pataas / Mag-scroll pababa", False),
 ]
 TYPING_LINES = [
     ("Send / Press enter", "presses Enter"),
-    ("Clear / Undo", "removes the last phrase"),
+    ("Delete last word / Backspace", "fixes a mistake"),
+    ("Scratch that / Undo", "removes the last phrase"),
+    ("Read it back / Basahin", "reads your message aloud"),
     ("Clear all", "empties the text box"),
     ("New line", "starts a new line"),
-    ("Stop typing", "back to commands"),
+    ("Dictate off / Stop typing", "back to commands"),
+    ("Mic off / Voice guide", "the Mic and Voice Guide buttons"),
 ]
 GAP_PX = 8
 
@@ -45,12 +77,33 @@ class VoiceCheatSheet:
                      fg=palette["secondary"]).grid(row=row, column=1, sticky="w", padx=(16, 0))
             row += 1
 
+        line("Voice: Standby", title=True)
+        for say, does in STANDBY_LINES:
+            line(f"“{say}”", does)
         line("Voice: Command", title=True)
         for say, does in COMMAND_LINES:
             line(f"“{say}”", does)
         line("Voice: Dictating", title=True)
         for say, does in TYPING_LINES:
             line(f"“{say}”", does)
+        line("Mic button", "Muted: the microphone is closed and nothing is heard")
+        # Second column: the control bar said aloud (the button lights up). Quit is never by voice.
+        side = tk.Frame(body, bg=palette["background"])
+        side.grid(row=0, column=2, rowspan=row, sticky="nw", padx=(24, 0))
+        tk.Label(side, text="Control bar: say the button", font=font, bg=palette["background"],
+                 fg=palette["primary"], anchor="w").pack(anchor="w")
+        for say, _ in BAR_LINES:
+            tk.Label(side, text=say.replace(" / ", "  ·  "), font=("Segoe UI", 11), bg=palette["background"],
+                     fg=palette["text"], anchor="w").pack(anchor="w")
+        tk.Label(side, text="Quit: press the button", font=("Segoe UI", 11), bg=palette["background"],
+                 fg=palette["secondary"], anchor="w").pack(anchor="w")
+        tk.Label(side, text="Tagalog", font=font, bg=palette["background"], fg=palette["primary"],
+                 anchor="w").pack(anchor="w", pady=(8, 0))
+        for say, typing in TAGALOG_LINES:
+            tk.Label(side, text=say.replace(" / ", "  ·  ") + ("  (dictating)" if typing else ""),
+                     font=("Segoe UI", 11), bg=palette["background"], fg=palette["text"], anchor="w").pack(anchor="w")
+        tk.Label(side, text="While dictating: Send · Clear text · Dictate off", font=("Segoe UI", 11),
+                 bg=palette["background"], fg=palette["secondary"], anchor="w").pack(anchor="w")
         line("Anything else", "shows ✕ Invalid and does nothing (or is typed while dictating)")
 
         buttons = tk.Frame(body, bg=palette["background"])

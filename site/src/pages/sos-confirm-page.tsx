@@ -68,7 +68,7 @@ export function SosConfirmPage() {
           ) : (
             <p className="text-destructive text-[10rem] leading-none font-black tabular-nums">{secondsLeft}</p>
           )}
-          <p className="text-muted-foreground text-2xl">Your emergency contacts will be alerted.</p>
+          <p className="text-muted-foreground text-2xl">Your emergency contacts and the IrisClick administrator will be alerted.</p>
         </div>
       )}
 

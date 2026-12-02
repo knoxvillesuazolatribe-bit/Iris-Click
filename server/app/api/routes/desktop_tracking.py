@@ -24,7 +24,7 @@ from app.config import get_settings
 from app.models import database
 from app.models.user import User
 from app.schemas.home import TrackingViewRead
-from app.services import home_service
+from app.services import active_user, home_service
 from app.services.home_service import HomeError
 from app.services.tracking_service import get_tracking_service
 
@@ -48,7 +48,12 @@ def _db():
 def linked_user(db: Session) -> User:
     session = desktop_link.load_session()
     if session is None:
-        raise HTTPException(status_code=409, detail=NOT_LINKED)
+        # Local mode (no IRISCLICK_CLOUD_URL, so no website link exists): use the
+        # person picked on this computer (name tile / sign-in), as calibration does.
+        user_id = active_user.get_user_id() if not desktop_link.cloud_url() else None
+        if user_id is None:
+            raise HTTPException(status_code=409, detail=NOT_LINKED)
+        session = {"user": {"user_id": user_id}}
     user = db.get(User, int(session["user"]["user_id"]))
     if user is None:  # desktop mode: the sync has not copied the user yet
         raise HTTPException(status_code=409, detail=NOT_READY)

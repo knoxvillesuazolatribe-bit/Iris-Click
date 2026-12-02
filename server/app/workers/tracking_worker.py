@@ -62,7 +62,7 @@ from app.core.gaze.smoothing import CursorGlide
 from app.desktop.camera_preview import PREVIEW_WIDTH, CameraPreview
 from app.desktop.display import enable_dpi_awareness
 from app.desktop.gaze_overlay import GazeOverlay
-from app.desktop.main_window import ControlBar
+from app.desktop.main_window import GUIDE_BUTTON, ControlBar
 from app.desktop.system_tray import (
     CALIBRATE_HERE,
     MIC,
@@ -79,6 +79,7 @@ from app.desktop.system_tray import (
     TOGGLE_PREVIEW,
     TOGGLE_VOICE,
     DICTATE,
+    VOICE,
     VOICE_CLEAR,
     VOICE_SEND,
     SystemTray,
@@ -211,6 +212,47 @@ def voice_click(worker: "TrackingWorker | None") -> bool:
     return True
 
 
+# Panel revision: control bar buttons said aloud. Quit is left out on purpose: a misheard word must
+# never close IrisClick for someone who cannot reach the mouse.
+SPOKEN_PRESS = {RECENTER: "Re-centre", RECALIBRATE: "Recalibrate", CALIBRATE_HERE: "Calibrate",
+                HOME: "Home", BACK: "Back", FORWARD: "Forward", NEXT_TAB: "Next Tab", CYCLE_EDGE: "Edge"}
+SPOKEN_SWITCH = {  # button: (turned on, turned off, already on, already off)
+    PAUSE: ("Tracking paused", "Tracking resumed", "Tracking is already paused", "Tracking is already on"),
+    TOGGLE_PREVIEW: ("Camera on", "Camera off", "Camera is already on", "Camera is already off"),
+    KEYBOARD: ("Keyboard open", "Keyboard closed", "Keyboard is already open", "Keyboard is already closed"),
+    GUIDE_BUTTON: ("Voice Guide open", "Voice Guide closed", "Voice Guide is already open",
+                   "Voice Guide is already closed"),
+}
+
+
+def spoken_button(worker: "TrackingWorker | None", button: str, want: object) -> tuple[bool, str]:
+    """A control bar button said aloud: exactly what pressing it does (the same command queue).
+    "... on" / "... off" do nothing when it is already so. Returns (done, what to show)."""
+    if worker is None:
+        return False, "IrisClick is closing"
+    if button == CYCLE_EDGE and isinstance(want, str):
+        if want == worker.navigator.config.edge_sensitivity:
+            return True, f"Edge is already {want}"
+        worker._set_edge(want, time.monotonic())
+        return True, f"Edge {want}"
+    if button in SPOKEN_SWITCH:
+        state = {PAUSE: lambda: worker.paused, TOGGLE_PREVIEW: lambda: worker.preview.visible,
+                 KEYBOARD: lambda: worker._extras.keyboard.visible,
+                 GUIDE_BUTTON: lambda: worker.bar.guide.visible}[button]()
+        turned_on, turned_off, already_on, already_off = SPOKEN_SWITCH[button]
+        if isinstance(want, bool) and bool(state) == want:
+            return True, already_on if want else already_off
+        if button == GUIDE_BUTTON:
+            worker.bar.guide.toggle()
+        else:
+            worker.commands.put(button)
+        return True, turned_off if state else turned_on
+    if button in SPOKEN_PRESS:
+        worker.commands.put(button)
+        return True, f"{SPOKEN_PRESS[button]} pressed"
+    return False, "Not a control bar button"
+
+
 class TrackingWorker:
     def __init__(self, settings: Settings, tracker: GazeTracker, model, pid_file: PidFile,
                  profile_id: str | None = None, posture=None, aim_error: float | None = None):
@@ -301,7 +343,9 @@ class TrackingWorker:
             self._extras = WorkerExtras(self.root, self.bar.win, settings, profile_id,
                                         self.screen_w, self.screen_h, self.voice.announce,
                                         on_mic_state=self.bar.set_voice, on_badge=self.bar.set_badge,
-                                        click=lambda: voice_click(worker()))
+                                        click=lambda: voice_click(worker()), speaking=self.speaker.playing,
+                                        bar=lambda button, want: spoken_button(worker(), button, want),
+                                        flash=self.bar.flash, read_aloud=self._read_aloud)
 
     def run(self):
         self.tray.start()
@@ -445,9 +489,12 @@ class TrackingWorker:
             elif command == KEYBOARD:  # H3 (Phase 9): open/close the on-screen keyboard
                 with contextlib.suppress(Exception):
                     self._extras.toggle_keyboard()
-            elif command == MIC:  # panel revision: voice commands / voice typing
+            elif command == MIC:  # panel revision: the microphone
                 with contextlib.suppress(Exception):
                     self._extras.mic_pressed()
+            elif command == VOICE:  # panel revision: voice commands standby / active
+                with contextlib.suppress(Exception):
+                    self._extras.voice_pressed()
             elif command in (DICTATE, VOICE_SEND, VOICE_CLEAR):  # panel revision: the bar's voice buttons
                 with contextlib.suppress(Exception):
                     voice = self._extras.voice
@@ -455,7 +502,17 @@ class TrackingWorker:
                      VOICE_CLEAR: voice.clear_pressed}[command]()
 
     def _cycle_edge(self, now: float):
-        level = next_edge_level(self.navigator.config.edge_sensitivity)
+        self._set_edge(next_edge_level(self.navigator.config.edge_sensitivity), now)
+
+    def _read_aloud(self, text: str) -> bool:
+        """"Read it back": the dictated text, spoken. The voice controller ignores the microphone while
+        it plays (Speaker.playing), so the read-back is never typed again."""
+        if not self.speaker.available:
+            return False
+        self.speaker.say(text)
+        return True
+
+    def _set_edge(self, level: str, now: float):
         self.navigator.set_edge_sensitivity(level)
         self.bar.set_edge_level(level)
         self.tray.set_edge_level(level)

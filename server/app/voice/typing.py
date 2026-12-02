@@ -26,6 +26,8 @@ VK_RETURN, VK_SHIFT, VK_CONTROL, VK_DELETE, VK_BACK = 0x0D, 0x10, 0x11, 0x2E, 0x
 KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x0002, 0x0004
 INPUT_KEYBOARD = 1
 TYPING_MODE_ENV = "VOICE_TYPING"  # "keys" (default) or "paste"
+# Dictated words are never typed into a command window: there, "Send" would run them as a command.
+TERMINAL_CLASSES = frozenset({"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "PseudoConsoleWindow"})
 UNDO_WITHIN_S = 60.0  # after this, "Clear" no longer removes a phrase: the text may have changed
 RESTORE_CLIPBOARD_AFTER_S = 0.4  # long enough for the app to read the pasted text
 
@@ -55,6 +57,29 @@ def focused_window() -> int | None:
     return ctypes.windll.user32.GetForegroundWindow()
 
 
+def focused_class() -> str:
+    """The kind of window that has keyboard focus ("" when unknown)."""
+    window = focused_window()
+    if not window:
+        return ""
+    name = ctypes.create_unicode_buffer(128)
+    ctypes.windll.user32.GetClassNameW(ctypes.c_void_p(window), name, 128)
+    return name.value
+
+
+def join_phrase(before: str, phrase: str) -> str:
+    """``phrase`` ready to follow ``before``: one space between, none before a comma or after a new
+    line, and a capital letter at the start of a new sentence."""
+    if not before:
+        return phrase
+    ended = before.rstrip(" ")
+    if ended.endswith((".", "?", "!", "\n")):
+        phrase = phrase[:1].upper() + phrase[1:]
+    if before.endswith("\n") or phrase.startswith("\n") or phrase[0] in ",.?!;:)":
+        return phrase
+    return " " + phrase
+
+
 class VoiceTyper:
     """Keeps a space between dictated phrases; send = Enter, clear = Ctrl+A then Delete,
     undo = Backspace over the last phrase.
@@ -66,7 +91,9 @@ class VoiceTyper:
     def __init__(self, send_events: Callable[[list[Event]], bool | None] | None = None,
                  paste: Callable[[str], bool] | None = None, mode: str | None = None,
                  window: Callable[[], int | None] = focused_window,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 window_class: Callable[[], str] = focused_class):
+        self._window_class = window_class
         self._send = send_events or send_input
         self._paste = paste or paste_text
         mode = (mode if mode is not None else os.environ.get(TYPING_MODE_ENV, "keys")).strip().lower()
@@ -74,16 +101,22 @@ class VoiceTyper:
         self.typed_any = False
         self.pasted = 0  # phrases that went in by paste
         self._window, self._clock = window, clock
-        self._phrases: list[tuple[int | None, int, float]] = []  # window, characters, when
+        self._phrases: list[tuple[int | None, str, float]] = []  # window, typed text, when
+        self._before = ""  # the text typed so far in this box, for spacing
 
     def reset(self) -> None:
-        self.typed_any = False
+        self.typed_any, self._before = False, ""
+
+    def in_terminal(self) -> bool:
+        return self._window_class() in TERMINAL_CLASSES
 
     def type_text(self, text: str) -> bool:
         """False if the phrase could be neither typed nor pasted."""
         if not text:
             return True
-        phrase = (" " if self.typed_any else "") + text
+        if self.in_terminal():
+            return False
+        phrase = join_phrase(self._before if self.typed_any else "", text)
         for way in (("paste", "keys") if self.mode == "paste" else ("keys", "paste")):
             if way == "keys":
                 done = self._send(text_events(phrase)) is not False
@@ -91,8 +124,8 @@ class VoiceTyper:
                 done = self._paste(phrase)
                 self.pasted += int(done)
             if done:
-                self.typed_any = True
-                self._phrases.append((self._window(), len(phrase), self._clock()))
+                self.typed_any, self._before = True, (self._before + phrase)[-200:]
+                self._phrases.append((self._window(), phrase, self._clock()))
                 return True
         logger.warning("Voice typing: the phrase could not be typed or pasted")
         return False
@@ -102,27 +135,67 @@ class VoiceTyper:
         window has focus now: then Backspace would delete something else."""
         if not self._phrases:
             return False
-        window, length, when = self._phrases[-1]
-        if window != self._window() or self._clock() - when > UNDO_WITHIN_S:
-            self._phrases.clear()
+        if not self._last_is_current():
             return False
-        if self._send(key_combo(VK_BACK) * length) is False:
+        if self._send(key_combo(VK_BACK) * len(self._phrases[-1][1])) is False:
             return False
         self._phrases.pop()
-        self.typed_any = bool(self._phrases)
+        self._rebuild()
         return True
+
+    def delete_word(self) -> bool:
+        """The last dictated word, else (nothing dictated here) Ctrl+Backspace in the focused box."""
+        if not self._phrases or not self._last_is_current():
+            return self._key(key_combo(VK_CONTROL, VK_BACK))
+        text = self._phrases[-1][1]
+        kept = text.rstrip()
+        kept = kept[:len(kept) - len(kept.split()[-1])].rstrip() if kept.split() else ""
+        return self._shorten(kept)
+
+    def backspace(self) -> bool:
+        if not self._phrases or not self._last_is_current():
+            return self._key(key_combo(VK_BACK))
+        return self._shorten(self._phrases[-1][1][:-1])
+
+    def _shorten(self, kept: str) -> bool:
+        window, text, when = self._phrases[-1]
+        if self._send(key_combo(VK_BACK) * (len(text) - len(kept))) is False:
+            return False
+        self._phrases.pop()
+        if kept:
+            self._phrases.append((window, kept, when))
+        self._rebuild()
+        return True
+
+    def _last_is_current(self) -> bool:
+        window, _, when = self._phrases[-1]
+        if window == self._window() and self._clock() - when <= UNDO_WITHIN_S:
+            return True
+        self._phrases.clear()
+        return False
+
+    def written(self) -> str:
+        """What IrisClick typed since dictation started (for "Read it back"); never other text."""
+        return "".join(text for _, text, _ in self._phrases).strip()
+
+    def _rebuild(self) -> None:
+        self._before = "".join(text for _, text, _ in self._phrases)[-200:]
+        self.typed_any = bool(self._phrases)
 
     def send(self) -> bool:
         return self._key(key_combo(VK_RETURN))
 
     def new_line(self) -> bool:
-        return self._key(key_combo(VK_SHIFT, VK_RETURN))
+        done = self._key(key_combo(VK_SHIFT, VK_RETURN))
+        if done:  # the next words start the new line: no space, and a capital letter
+            self.typed_any, self._before = True, "\n"
+        return done
 
     def clear(self) -> bool:
         return self._key(key_combo(VK_CONTROL, ord("A")) + key_combo(VK_DELETE))
 
     def _key(self, events: list[Event]) -> bool:
-        self.typed_any = False
+        self.reset()
         self._phrases.clear()
         return self._send(events) is not False
 

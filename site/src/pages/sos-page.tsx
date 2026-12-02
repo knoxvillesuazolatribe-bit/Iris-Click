@@ -60,15 +60,17 @@ export function SosPage() {
     )
   }
 
-  const { contacts, location_text: location, email_configured: emailReady, sms_configured: smsReady } = load.overview
+  const { contacts, admins, location_text: location, email_configured: emailReady, sms_configured: smsReady } =
+    load.overview
   const hasContacts = contacts.length > 0
-  const emailContacts = contacts.filter((c) => c.email_address).length
+  const canAlert = hasContacts || admins.length > 0 // the administrators are alerted too
+  const emailContacts = contacts.filter((c) => c.email_address).length + admins.length
 
   return (
     <main className="bg-background text-foreground mx-auto flex min-h-svh max-w-5xl flex-col gap-8 p-6">
       {header}
 
-      {!hasContacts ? (
+      {!canAlert ? (
         <Alert variant="destructive" role="alert">
           <AlertTitle className="text-xl">No emergency contacts yet</AlertTitle>
           <AlertDescription className="text-lg">
@@ -77,6 +79,14 @@ export function SosPage() {
         </Alert>
       ) : (
         <>
+          {!hasContacts && (
+            <Alert role="status">
+              <AlertTitle className="text-xl">No personal contacts yet</AlertTitle>
+              <AlertDescription className="text-lg">
+                SOS will alert only the IrisClick administrator. Ask a caregiver to add family contacts.
+              </AlertDescription>
+            </Alert>
+          )}
           {!emailReady && (
             <Alert variant="destructive" role="alert">
               <AlertTitle className="text-xl">Email is not set up on this computer</AlertTitle>
@@ -105,8 +115,14 @@ export function SosPage() {
           <UsersRound className="size-8" aria-hidden />
           Who will be alerted
         </h2>
-        {hasContacts ? (
+        {canAlert ? (
           <ul className="space-y-2 text-xl">
+            {admins.map((a) => (
+              <li key={`admin-${a.email}`}>
+                <span className="font-semibold">{a.name}</span>
+                <span className="text-muted-foreground"> (IrisClick administrator) · {a.email}</span>
+              </li>
+            ))}
             {contacts.map((c) => (
               <li key={c.contact_id}>
                 <span className="font-semibold">{c.contact_name}</span>

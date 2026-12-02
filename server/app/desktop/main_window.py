@@ -26,6 +26,7 @@ from app.desktop.system_tray import (
     RECENTER,
     TOGGLE_PREVIEW,
     TOGGLE_VOICE,
+    VOICE,
     VOICE_CLEAR,
     VOICE_SEND,
 )
@@ -51,7 +52,7 @@ BADGE_MS = 4000
 BADGE_CHARS = 56  # two lines of the status area
 BADGE_COLOURS = {"valid": SUCCESS, "invalid": ERROR, "typing": WARNING, "info": PRIMARY}
 # Fixed widths (characters), so a button never moves under the user's gaze when its text changes.
-VOICE_CHARS, DICTATE_CHARS = 14, 10
+VOICE_CHARS, DICTATE_CHARS, MIC_CHARS = 14, 10, 9
 
 
 def fit_badge(text: str, limit: int = BADGE_CHARS) -> str:
@@ -66,6 +67,9 @@ def fit_badge(text: str, limit: int = BADGE_CHARS) -> str:
     return text[:limit - 1] + "…"
 # A stray wink can land on Quit by accident; require a second press in time.
 QUIT_CONFIRM_MS = 4000
+# A button said aloud lights up like a press, so people see the voice and the button are the same.
+FLASH_MS = 450
+GUIDE_BUTTON = "voice_guide"  # the "? Voice Guide" button (as app/voice/commands.GUIDE)
 
 
 class ControlBar:
@@ -75,6 +79,9 @@ class ControlBar:
         self._last_state = None
         self._badge_job = None
         self._status_text = "starting"
+        self._by_command: dict[str, tk.Button] = {}   # command id -> its button (for flash)
+        self._rest: dict[tk.Button, tuple[str, str]] = {}  # each button's colours when not lit
+        self._flash_jobs: dict[tk.Button, str] = {}
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -94,9 +101,9 @@ class ControlBar:
         self._status.pack(side="left", padx=(0, 8))
 
         self._pause = self._button(frame, "Pause", PAUSE)
-        # Panel revision: the voice mode. Coloured while the microphone is on (RA 10173: the
-        # user always sees when IrisClick is listening).
-        self._voice = self._button(frame, "Voice: Off", MIC, width=VOICE_CHARS)
+        # Panel revision: the voice mode. The Mic button (second row) is coloured while the
+        # microphone is on (RA 10173: the user always sees when IrisClick can hear).
+        self._voice = self._button(frame, "Voice: Off", VOICE, width=VOICE_CHARS)
         self._camera = self._button(frame, "Camera: on", TOGGLE_PREVIEW)
         self._edge = self._button(frame, "Edge: medium", CYCLE_EDGE)
         self._recenter = self._button(frame, "Re-centre", RECENTER)
@@ -111,10 +118,12 @@ class ControlBar:
         self._button(self._extra_row, "Next Tab", NEXT_TAB)  # Phase 6: Ctrl+Tab
         self._button(self._extra_row, "Keyboard", KEYBOARD)  # Phase 9: on-screen keyboard
         # Panel revision: voice quick actions.
+        self._mic = self._button(self._extra_row, "Mic: Muted", MIC, width=MIC_CHARS)
         self._dictate = self._button(self._extra_row, "Dictate: Off", DICTATE, width=DICTATE_CHARS)
         self._button(self._extra_row, "Send / Enter", VOICE_SEND)
         self._button(self._extra_row, "Clear Text", VOICE_CLEAR)
-        self._button(self._extra_row, "? Voice Guide", None, command=lambda: self.guide.toggle())
+        self._by_command[GUIDE_BUTTON] = self._button(self._extra_row, "? Voice Guide", None,
+                                                      command=lambda: self.guide.toggle())
         self._quit = self._button(frame, "Quit", None, command=self._quit_pressed)
         self._extra_row.pack(in_=frame, side="left", before=self._quit)
 
@@ -148,7 +157,34 @@ class ControlBar:
             command=command or (lambda: self._commands.put(command_name)),
         )
         button.pack(side="left", padx=3)
+        if command_name:
+            self._by_command[command_name] = button
         return button
+
+    def _paint(self, button: tk.Button, text: str, bg: str, fg: str) -> None:
+        """A button's state colours; while it is lit by a spoken command they apply when the light ends."""
+        self._rest[button] = (bg, fg)
+        if button in self._flash_jobs:
+            button.configure(text=text)
+        else:
+            button.configure(text=text, bg=bg, fg=fg)
+
+    def flash(self, command_name: str) -> None:
+        """Lights the button for ``command_name`` briefly, as if it had been pressed."""
+        button = self._by_command.get(command_name)
+        if button is None:
+            return
+        if button in self._flash_jobs:
+            self.win.after_cancel(self._flash_jobs[button])
+        else:
+            self._rest.setdefault(button, (button.cget("bg"), button.cget("fg")))
+        button.configure(bg=TEXT, fg=BACKGROUND)
+        self._flash_jobs[button] = self.win.after(FLASH_MS, lambda: self._end_flash(button))
+
+    def _end_flash(self, button: tk.Button) -> None:
+        self._flash_jobs.pop(button, None)
+        bg, fg = self._rest.get(button, (PANEL, TEXT))
+        button.configure(bg=bg, fg=fg)
 
     def _quit_pressed(self):
         if self._quit_armed_job is not None:
@@ -202,17 +238,21 @@ class ControlBar:
         if self._badge_job is None:
             self._status.configure(text=status)
         self._dot.configure(fg=STATUS_COLOURS[kind])
-        self._pause.configure(text="Resume" if paused else "Pause",
-                              bg=SUCCESS if paused else PANEL,
-                              fg=BACKGROUND if paused else TEXT)
+        self._paint(self._pause, "Resume" if paused else "Pause",
+                    SUCCESS if paused else PANEL, BACKGROUND if paused else TEXT)
 
-    def set_voice(self, listening: bool, typing: bool):
-        """The voice mode: Off (grey), Command (blue) or Dictating (amber)."""
-        mode, colour = (("Dictating", WARNING) if typing else
-                        ("Command", PRIMARY) if listening else ("Off", PANEL))
-        self._voice.configure(text=f"Voice: {mode}", bg=colour, fg=BACKGROUND if listening or typing else TEXT)
-        self._dictate.configure(text=f"Dictate: {'On' if typing else 'Off'}",
-                                bg=WARNING if typing else PANEL, fg=BACKGROUND if typing else TEXT)
+    def set_voice(self, state: str):
+        """Muted (Voice: Off, grey), Standby (blue text), Command (blue) or Dictating (amber)."""
+        typing = state == "dictating"
+        mode, colour, text = {"muted": ("Off", PANEL, TEXT), "standby": ("Standby", PANEL, PRIMARY),
+                              "command": ("Command", PRIMARY, BACKGROUND),
+                              "dictating": ("Dictating", WARNING, BACKGROUND)}[state]
+        self._paint(self._voice, f"Voice: {mode}", colour, text)
+        muted = state == "muted"
+        self._paint(self._mic, "Mic: Muted" if muted else "Mic: On", PANEL if muted else SUCCESS,
+                    TEXT if muted else BACKGROUND)
+        self._paint(self._dictate, f"Dictate: {'On' if typing else 'Off'}",
+                    WARNING if typing else PANEL, BACKGROUND if typing else TEXT)
 
     def set_badge(self, text: str, kind: str):
         """kind: "valid", "invalid", "typing" or "info". Shown in the status area for a few seconds."""
@@ -234,6 +274,5 @@ class ControlBar:
         self._edge.configure(text=f"Edge: {level}")
 
     def set_recentering(self, active: bool):
-        self._recenter.configure(text="Cancel re-centre" if active else "Re-centre",
-                                 bg=WARNING if active else PANEL,
-                                 fg=BACKGROUND if active else TEXT)
+        self._paint(self._recenter, "Cancel re-centre" if active else "Re-centre",
+                    WARNING if active else PANEL, BACKGROUND if active else TEXT)

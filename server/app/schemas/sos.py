@@ -45,8 +45,14 @@ class SosContactRead(BaseModel):
     relationship: str | None
 
 
+class SosAdminRead(BaseModel):
+    name: str
+    email: str
+
+
 class SosOverviewRead(BaseModel):
     contacts: list[SosContactRead]
+    admins: list[SosAdminRead] = []  # IrisClick administrators, always alerted by email
     location_text: str | None
     email_configured: bool
     sms_configured: bool

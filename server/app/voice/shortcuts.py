@@ -10,28 +10,25 @@ no spaces, no hidden user name), so a bad entry is dropped, never opened.
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from app.config import STORAGE_DIR
 from app.services.user_apps_service import UserAppsError, clean_url
+from app.voice import installed_apps, sites
 from app.voice.commands import normalize
 
 logger = logging.getLogger("irisclick.voice.shortcuts")
 
 SHORTCUTS_PATH = STORAGE_DIR / "voice_shortcuts.json"
 MAX_SHORTCUTS = 50
-WEBSITE, APP = "website", "app"
+WEBSITE, APP, INSTALLED = "website", "app", "installed"
 
-# Always available (the same sites the Apps picker suggests).
-KNOWN_SITES = {
-    "facebook": "https://www.facebook.com",
-    "messenger": "https://www.messenger.com",
-    "youtube": "https://www.youtube.com",
-    "google": "https://www.google.com",
-    "gmail": "https://mail.google.com",
-}
+# Opened as the installed app when there is one ("Open Zoom"), otherwise as the website.
+APP_FIRST = frozenset({"messenger desktop", "messenger app",
+                       "zoom", "discord", "spotify", "teams", "microsoft teams", "slack", "onedrive", "one drive",
+                       "viber", "outlook", "notion", "figma"})
 # Built-in app keys of app/services/apps_service.py (never a path from a request).
 KNOWN_APPS = {"calculator": "calculator", "calendar": "calendar", "word": "word",
               "microsoft word": "word", "excel": "excel", "powerpoint": "powerpoint",
@@ -40,9 +37,10 @@ KNOWN_APPS = {"calculator": "calculator", "calendar": "calendar", "word": "word"
 
 @dataclass(frozen=True)
 class Target:
-    kind: str     # WEBSITE or APP
+    kind: str     # WEBSITE, APP or INSTALLED
     label: str
-    value: str    # checked URL, or an apps_service app id
+    value: str    # checked URL, an apps_service app id, or the id Windows gave an installed app
+    alternative: "Target | None" = None  # the website of an app (or the app of a website) with the same name
 
 
 def names_for(label: str, url: str) -> set[str]:
@@ -96,13 +94,25 @@ def save(rows: list[dict], path: Path | None = None) -> tuple[int, int]:
 
 
 def directory(path: Path | None = None) -> dict[str, Target]:
-    """Normalised spoken name -> what it opens. Saved tiles win over the built-in names."""
+    """Normalised spoken name -> what it opens. Saved tiles win over the built-in names, then built-in
+    apps and websites, then whatever Windows has installed."""
     found: dict[str, Target] = {}
-    for name, url in KNOWN_SITES.items():
-        for n in names_for(name, url):
-            found[n] = Target(WEBSITE, name.title(), url)
+    for name, label, url in sites.spoken_sites():
+        site = Target(WEBSITE, label, url)
+        found[normalize(name)] = site
+        host = (urlsplit(url).hostname or "").removeprefix("www.")
+        if host.split(".")[0] == normalize(name).replace(" ", ""):  # "reddit.com", not "docs.google.com"
+            found.setdefault(host, site)
     for name, key in KNOWN_APPS.items():
         found[name] = Target(APP, name.title(), key)
+    for name, app in installed_apps.installed().items():
+        target = Target(INSTALLED, app.label, app.app_id)
+        site = found.get(name)
+        if site is None:
+            found[name] = target
+        elif site.kind == WEBSITE:
+            first, second = (target, site) if name in APP_FIRST else (site, target)
+            found[name] = replace(first, alternative=second)
     for target in load_saved(path):
         for n in names_for(target.label, target.value):
             found[n] = target
