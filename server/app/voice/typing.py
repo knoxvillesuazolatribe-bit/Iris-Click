@@ -92,8 +92,8 @@ class VoiceTyper:
                  paste: Callable[[str], bool] | None = None, mode: str | None = None,
                  window: Callable[[], int | None] = focused_window,
                  clock: Callable[[], float] = time.monotonic,
-                 window_class: Callable[[], str] = focused_class):
-        self._window_class = window_class
+                 window_class: Callable[[], str] | None = None):
+        self._window_class = window_class or (lambda: focused_class())  # looked up each time (tests)
         self._send = send_events or send_input
         self._paste = paste or paste_text
         mode = (mode if mode is not None else os.environ.get(TYPING_MODE_ENV, "keys")).strip().lower()
