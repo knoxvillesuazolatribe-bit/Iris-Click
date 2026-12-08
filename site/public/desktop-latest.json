@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
   "download_url": "https://github.com/knoxvillesuazolatribe-bit/Iris-Click/releases/download/v1.0.0/IrisClick-Desktop-Setup.exe",
-  "notes": "Voice commands and dictation (say \"Open voice command\"), spoken control bar buttons, Tagalog phrases, soft chimes, Read it back, Scratch that and a Patient speaking pace; SOS also alerts IrisClick administrators.",
-  "sha256": "84b6a4c6231065fe502a3c998676516b52449e0dc3f06214e0f594c9a38203f0"
+  "notes": "Keypress navigation: say \"Tab\", \"Previous field\", \"Escape\", \"Arrow down 3 times\", \"Switch window\" or \"Address bar\", or use the new key row on the on-screen keyboard. Plus voice commands and dictation (say \"Open voice command\"), Tagalog phrases, soft chimes, Read it back and Scratch that; SOS also alerts IrisClick administrators.",
+  "sha256": "c1db089b8395a07a1de4ec2476a62014d46f3b8e20630284d49d018cf4ad7a0f"
 }
