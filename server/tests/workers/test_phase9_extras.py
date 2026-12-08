@@ -112,6 +112,9 @@ def test_resting_eyes_are_ignored():
     ("space", False, ("press", ("space",))),
     ("copy", False, ("hotkey", ("ctrl", "c"))), ("paste", False, ("hotkey", ("ctrl", "v"))),
     ("caps", False, ("caps", ())), ("move", False, ("move", ())), ("close", False, ("close", ())),
+    ("tab", False, ("press", ("tab",))), ("esc", False, ("press", ("esc",))), ("down", False, ("press", ("down",))),
+    ("pagedown", False, ("press", ("pagedown",))), ("shift_tab", False, ("hotkey", ("shift", "tab"))),
+    ("switch_window", False, ("hotkey", ("alt", "tab"))), ("address_bar", False, ("hotkey", ("ctrl", "l"))),
 ])
 def test_key_actions(key, caps, expected):
     assert key_action(key, caps) == expected
@@ -122,7 +125,9 @@ def test_layout_has_every_letter_and_12_columns_per_row():
     assert set("ABCDEFGHIJKLMNOPQRSTUVWXYZ") <= set(keys)
     assert {"backspace", "enter", "space", "copy", "paste", "caps", "close", "move"} <= set(keys)
     assert all(sum(span for *_rest, span in row) == 12 for row in ROWS)
-    assert keyboard_size()[:2] == (12 * KEY_PX + 11 * GAP_PX, 4 * KEY_PX + 3 * GAP_PX)
+    assert {"esc", "tab", "shift_tab", "left", "up", "down", "right", "pageup", "pagedown",
+            "switch_window", "address_bar"} <= set(keys)  # keypress navigation row
+    assert keyboard_size()[:2] == (12 * KEY_PX + 11 * GAP_PX, 5 * KEY_PX + 4 * GAP_PX)
 
 
 # --- Hooks in tracking_worker.py ------------------------------------------------------------------

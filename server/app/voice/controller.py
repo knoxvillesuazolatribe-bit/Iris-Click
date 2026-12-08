@@ -27,7 +27,7 @@ from collections.abc import Callable
 from app.voice import commands as cmd
 from app.voice import installed_apps, shortcuts, spoken
 from app.voice.recognizer import Heard, Recognizer
-from app.voice.typing import VoiceTyper
+from app.voice.typing import NAV_KEYS, VoiceTyper
 from app.voice.wake import (DICTATION_ACTIONS, MAYBE_TAIL, READ, SCRATCH, SLEEP_PHRASES, STOP, SURE_TAIL, ending,
                             min_score, sleep_tail)
 
@@ -565,6 +565,8 @@ class VoiceController:
             pass  # the small listener already did it
         elif result.kind == cmd.ACTION and result.action == cmd.BAR:
             self._press(result.button or "", result.want)
+        elif result.kind == cmd.ACTION and result.action == cmd.KEY:
+            self._press_key(result.button or "", result.times)
         elif result.kind == cmd.ACTION and result.action == cmd.MIC_OFF:
             self._flash(SPOKEN_BUTTON[cmd.MIC_OFF])
             self.mic_pressed()
@@ -621,6 +623,15 @@ class VoiceController:
         else:
             self._tell(f"✖ {outcome}", False, f"✕ {outcome}")
         self._last_valid = self._clock()
+
+    def _press_key(self, key: str, times: int) -> None:
+        """Keypress navigation: the key goes to the app in front (the bar never takes focus)."""
+        label = NAV_KEYS[key][1] + (f" ×{times}" if times > 1 else "")
+        if self.typer.press(key, times):
+            self._valid(f"Pressed {label}")
+        else:
+            self._tell(f"✖ Could not press {label} here", False, f"✕ Could not press {label}")
+        self._state_changed()
 
     def _act(self, action: str) -> None:
         """One valid action, from speech or from a control bar button."""
