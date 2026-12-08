@@ -49,6 +49,27 @@ def key_combo(*vks: int) -> list[Event]:
     return [("key", vk, False) for vk in vks] + [("key", vk, True) for vk in reversed(vks)]
 
 
+# Keypress navigation by voice ("Tab", "Arrow down 3 times", "Switch window"): key id -> (keys, label).
+VK_TAB, VK_ESCAPE, VK_SPACE, VK_MENU = 0x09, 0x1B, 0x20, 0x12
+VK_PRIOR, VK_NEXT, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN = 0x21, 0x22, 0x25, 0x26, 0x27, 0x28
+# Sent with KEYEVENTF_EXTENDEDKEY, so they are the real arrow / page keys, never the number pad.
+EXTENDED_KEYS = frozenset({VK_PRIOR, VK_NEXT, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN})
+KEYEVENTF_EXTENDEDKEY = 0x0001
+NAV_KEYS: dict[str, tuple[tuple[int, ...], str]] = {
+    "tab": ((VK_TAB,), "Tab"), "shift_tab": ((VK_SHIFT, VK_TAB), "Shift+Tab"),
+    "escape": ((VK_ESCAPE,), "Escape"), "space": ((VK_SPACE,), "Space"),
+    "up": ((VK_UP,), "Arrow up"), "down": ((VK_DOWN,), "Arrow down"),
+    "left": ((VK_LEFT,), "Arrow left"), "right": ((VK_RIGHT,), "Arrow right"),
+    "page_up": ((VK_PRIOR,), "Page up"), "page_down": ((VK_NEXT,), "Page down"),
+    "switch_window": ((VK_MENU, VK_TAB), "Switch window (Alt+Tab)"),
+    "address_bar": ((VK_CONTROL, ord("L")), "Address bar (Ctrl+L)"),
+}
+
+
+def nav_key_events(key: str, times: int = 1) -> list[Event]:
+    return key_combo(*NAV_KEYS[key][0]) * max(1, times)
+
+
 def focused_window() -> int | None:
     """The window that has keyboard focus (IrisClick's own windows never take it)."""
     if sys.platform != "win32":
@@ -194,6 +215,10 @@ class VoiceTyper:
     def clear(self) -> bool:
         return self._key(key_combo(VK_CONTROL, ord("A")) + key_combo(VK_DELETE))
 
+    def press(self, key: str, times: int = 1) -> bool:
+        """A navigation key (``NAV_KEYS``) into the app in front, ``times`` times."""
+        return self._key(nav_key_events(key, times))
+
     def _key(self, events: list[Event]) -> bool:
         self.reset()
         self._phrases.clear()
@@ -228,7 +253,8 @@ def send_input(events: list[Event]) -> bool:
                     inputs.append(INPUT(INPUT_KEYBOARD, _U(ki=ki)))
         else:
             _, vk, up = event
-            ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, 0)
+            flags = (KEYEVENTF_KEYUP if up else 0) | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_KEYS else 0)
+            ki = KEYBDINPUT(vk, 0, flags, 0, 0)
             inputs.append(INPUT(INPUT_KEYBOARD, _U(ki=ki)))
     array = (INPUT * len(inputs))(*inputs)
     sent = ctypes.windll.user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))

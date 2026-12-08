@@ -600,11 +600,12 @@ def test_unsure_short_commands_are_not_boosted(text, kept):
 
 
 def test_every_command_in_the_voice_guide_is_valid():
-    from app.desktop.voice_cheatsheet import BAR_LINES, COMMAND_LINES, STANDBY_LINES, TYPING_LINES
+    from app.desktop.voice_cheatsheet import BAR_LINES, COMMAND_LINES, KEY_LINES, STANDBY_LINES, TYPING_LINES
 
     from app.desktop.voice_cheatsheet import TAGALOG_LINES
     tagalog = [((say, ""), typing) for say, typing in TAGALOG_LINES]
-    for lines, typing in ((STANDBY_LINES, False), (COMMAND_LINES, False), (BAR_LINES, False), (TYPING_LINES, True),
+    for lines, typing in ((STANDBY_LINES, False), (COMMAND_LINES, False), (BAR_LINES, False), (KEY_LINES, False),
+                          (TYPING_LINES, True),
                           *(([line], typing) for line, typing in tagalog)):
         for phrases, _ in lines:
             for phrase in phrases.split(" / "):

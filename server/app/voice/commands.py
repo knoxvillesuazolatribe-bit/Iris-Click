@@ -30,6 +30,7 @@ DELETE_WORD, BACKSPACE, SEARCH_LAST = "delete_word", "backspace", "search_last"
 READ_BACK = "read_back"  # reads the dictated message aloud"
 WAKE, SLEEP = "wake", "sleep"  # voice control Standby -> Active, and back
 BAR, MIC_OFF = "bar", "mic_off"  # a control bar button said aloud; "Mic off"
+KEY = "key"  # keypress navigation: "Tab", "Escape", "Arrow down 3 times", "Switch window"
 PREFER_SITE, PREFER_APP = "site", "app"  # "Go to Spotify" the website, "Launch Spotify" the app
 # Short words that noise can resemble and that act on the user's app: an unsure match is rejected.
 CAREFUL_PHRASES = frozenset({"click", "click here", "send", "send it", "enter", "press enter", "send message",
@@ -93,9 +94,30 @@ BAR_COMMAND = {  # only outside dictation: while typing these could be words of 
     "keyboard off": ("keyboard", False), "close keyboard": ("keyboard", False), "hide keyboard": ("keyboard", False),
 }
 MIC_OFF_PHRASES = frozenset({"mic off", "mute mic", "microphone off", "mute microphone", "turn mic off"})
+# Keypress navigation (only outside dictation: while typing, "tab" or "escape" could be words).
+# Key ids as in app.voice.typing.NAV_KEYS. A count may follow: "arrow down 3 times", "press tab twice".
+KEY_PHRASES = {
+    "tab": "tab", "press tab": "tab", "tab key": "tab", "next field": "tab", "next box": "tab",
+    "shift tab": "shift_tab", "press shift tab": "shift_tab", "previous field": "shift_tab",
+    "previous box": "shift_tab", "back tab": "shift_tab",
+    "escape": "escape", "press escape": "escape", "escape key": "escape",
+    "arrow up": "up", "up arrow": "up", "press up": "up", "arrow down": "down", "down arrow": "down",
+    "press down": "down", "arrow left": "left", "left arrow": "left", "press left": "left",
+    "arrow right": "right", "right arrow": "right", "press right": "right",
+    "page up": "page_up", "press page up": "page_up", "page down": "page_down", "press page down": "page_down",
+    "press space": "space", "space bar": "space", "spacebar": "space", "press space bar": "space",
+    "switch window": "switch_window", "switch windows": "switch_window", "next window": "switch_window",
+    "alt tab": "switch_window", "switch app": "switch_window", "switch apps": "switch_window",
+    "address bar": "address_bar", "go to address bar": "address_bar", "select address bar": "address_bar",
+}
+MAX_KEY_TIMES = 10
+NUMBER_WORDS = {"one": 1, "two": 2, "to": 2, "too": 2, "three": 3, "four": 4, "for": 4, "five": 5, "six": 6,
+                "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+KEY_TIMES = re.compile(r"^(?P<key>.+?)\s+(?:(?P<n>\d+|" + "|".join(NUMBER_WORDS) + r")\s+times?|(?P<twice>twice|thrice))$")
 # Typing actions that are also control bar buttons: they work outside dictation too.
 BUTTON_ACTIONS = frozenset({"send", "send message", "send it", "press enter", "send the message",
-                            "press the enter key", "clear", "clear text", "undo", "undo that", "delete that",
+                            "press the enter key", "enter", "enter key", "backspace", "back space",
+                            "clear", "clear text", "undo", "undo that", "delete that",
                             "scratch that", "read it back", "read it", "read back", "read my message", "basahin"})
 ACTIONS_COMMAND = {  # only while not typing: while typing these are ordinary words
     "scroll up": SCROLL_UP, "scroll down": SCROLL_DOWN, "click": CLICK, "click here": CLICK,
@@ -130,8 +152,9 @@ class Classified:
     reason: str = ""              # short, user-facing: shown on screen
     url: str | None = None        # a spoken address or a search, already checked
     prefer: str | None = None     # PREFER_SITE or PREFER_APP when a name is both
-    button: str | None = None     # BAR: the control bar button
+    button: str | None = None     # BAR: the control bar button; KEY: the key id
     want: bool | str | None = None  # BAR: True on, False off, an Edge level, None press
+    times: int = 1                # KEY: how many presses
 
     @property
     def valid(self) -> bool:
@@ -207,6 +230,12 @@ def classify(text: str | None, confidence: float = 1.0, typing: bool = False,
 
     if phrase in ACTIONS_COMMAND:
         return Classified(ACTION, action=ACTIONS_COMMAND[phrase], reason=_action_label(ACTIONS_COMMAND[phrase]))
+    if (key := key_command(phrase)) is not None:
+        if confidence < MIN_CAREFUL_CONFIDENCE:  # a key acts on the user's app: never on a guess
+            return Classified(INVALID, reason=UNSURE)
+        key_id, times = key
+        return Classified(ACTION, action=KEY, button=key_id, times=times,
+                          reason=f"Pressed {key_id.replace('_', ' ')}" + (f" ×{times}" if times > 1 else ""))
     if phrase in BUTTON_ACTIONS:  # the Send / Enter and Clear Text buttons, said aloud
         return Classified(ACTION, action=ACTIONS_TYPING[phrase], reason=_action_label(ACTIONS_TYPING[phrase]))
     if ACTIONS_TYPING.get(phrase) == STOP_TYPING:
@@ -235,6 +264,20 @@ def classify(text: str | None, confidence: float = 1.0, typing: bool = False,
     if phrase in ACTIONS_TYPING:
         return Classified(INVALID, reason='Say "Start typing" first')
     return Classified(INVALID, reason="Unrecognized command")
+
+
+def key_command(phrase: str) -> tuple[str, int] | None:
+    """'arrow down 3 times' -> ('down', 3); 'tab' -> ('tab', 1); anything else -> None."""
+    if phrase in KEY_PHRASES:
+        return KEY_PHRASES[phrase], 1
+    counted = KEY_TIMES.match(phrase)
+    if not counted or counted.group("key") not in KEY_PHRASES:
+        return None
+    word = counted.group("n") or counted.group("twice")
+    times = {"twice": 2, "thrice": 3}.get(word) or NUMBER_WORDS.get(word) or int(word)
+    if not 1 <= times <= MAX_KEY_TIMES:
+        return None
+    return KEY_PHRASES[counted.group("key")], times
 
 
 def _dictation(typed: str) -> Classified:
@@ -277,7 +320,7 @@ def typing_phrases() -> list[str]:
 def command_phrases(known_names: set[str] | frozenset[str]) -> list[str]:
     """Every exact phrase the command grammar listens for (helps the recogniser hear them)."""
     phrases = set(ACTIONS_ANY_MODE) | set(ACTIONS_TYPING) | set(ACTIONS_COMMAND) | set(SLEEP_PHRASES) | set(WAKE_PHRASES)
-    phrases |= set(BAR_ANY_MODE) | set(BAR_COMMAND) | MIC_OFF_PHRASES
+    phrases |= set(BAR_ANY_MODE) | set(BAR_COMMAND) | MIC_OFF_PHRASES | set(KEY_PHRASES)
     for name in known_names:
         said = {name, name.replace(".", " dot ")} if "." in name else {name}
         phrases.update(f"{prefix} {n}" for prefix in ("go to", "open", "launch", "visit", "buksan ang", "pumunta sa")

@@ -14,14 +14,14 @@ STANDBY_LINES = [
     ("Voice command on / Open voice command", "starts listening for commands"),
 ]
 COMMAND_LINES = [
-    ("Open Facebook", "opens a website (also Gmail, Canva, YouTube...)"),
-    ("Open Notepad", "starts an app on this computer"),
+    ("Open Facebook", "opens a website (Gmail, YouTube...)"),
+    ("Open Notepad", "starts an app"),
     ("Go to reddit dot com", "opens a web address"),
     ("Search for water cycle", "searches Google"),
     ("Scroll up / Scroll down", "scrolls the page"),
-    ("Click", "clicks where the cursor is"),
-    ("Type / Dictate on", "types what you say into the text box"),
-    ("Voice command off / Close voice command", "back to standby (also while dictating)"),
+    ("Click", "clicks at the cursor"),
+    ("Type / Dictate on", "types what you say"),
+    ("Voice command off / Close voice command", "back to standby"),
 ]
 # The control bar said aloud (in Voice: Command): the same as pressing the button, which lights up.
 BAR_LINES = [
@@ -40,10 +40,23 @@ BAR_LINES = [
 # Tagalog (said in Voice: Command unless marked as while dictating). Heard by the English recogniser,
 # so they are longer phrases that do not occur in everyday talk.
 TAGALOG_LINES = [
-    ("Buksan ang voice command / Patayin ang voice command", False),
+    ("Buksan ang voice command", False),
+    ("Patayin ang voice command", False),
     ("Buksan ang Facebook / Pumunta sa YouTube", False),
     ("Mag-type / Magsulat", False),
     ("Mag-scroll pataas / Mag-scroll pababa", False),
+]
+# Keypress navigation (in Voice: Command): the key goes to the app in front. A count may follow.
+KEY_LINES = [
+    ("Tab / Shift tab", ""),
+    ("Next field / Previous field", ""),
+    ("Press enter / Escape", ""),
+    ("Arrow up / Arrow down", ""),
+    ("Arrow left / Arrow right", ""),
+    ("Page up / Page down", ""),
+    ("Press space / Backspace", ""),
+    ("Switch window / Address bar", ""),
+    ("Arrow down 3 times", ""),
 ]
 TYPING_LINES = [
     ("Send / Press enter", "presses Enter"),
@@ -86,7 +99,7 @@ class VoiceCheatSheet:
         line("Voice: Dictating", title=True)
         for say, does in TYPING_LINES:
             line(f"“{say}”", does)
-        line("Mic button", "Muted: the microphone is closed and nothing is heard")
+        line("Mic button", "Muted: nothing is heard")
         # Second column: the control bar said aloud (the button lights up). Quit is never by voice.
         side = tk.Frame(body, bg=palette["background"])
         side.grid(row=0, column=2, rowspan=row, sticky="nw", padx=(24, 0))
@@ -104,7 +117,17 @@ class VoiceCheatSheet:
                      font=("Segoe UI", 11), bg=palette["background"], fg=palette["text"], anchor="w").pack(anchor="w")
         tk.Label(side, text="While dictating: Send · Clear text · Dictate off", font=("Segoe UI", 11),
                  bg=palette["background"], fg=palette["secondary"], anchor="w").pack(anchor="w")
-        line("Anything else", "shows ✕ Invalid and does nothing (or is typed while dictating)")
+        line("Anything else", "✕ Invalid: nothing happens (typed while dictating)")
+        # Third column: keypress navigation, like the keys on a keyboard.
+        keys = tk.Frame(body, bg=palette["background"])
+        keys.grid(row=0, column=3, rowspan=row, sticky="nw", padx=(24, 0))
+        tk.Label(keys, text="Keys: say the key", font=font, bg=palette["background"],
+                 fg=palette["primary"], anchor="w").pack(anchor="w")
+        for say, _ in KEY_LINES:
+            tk.Label(keys, text=say.replace(" / ", "  ·  "), font=("Segoe UI", 11), bg=palette["background"],
+                     fg=palette["text"], anchor="w").pack(anchor="w")
+        tk.Label(keys, text="Goes to the app in front", font=("Segoe UI", 11), bg=palette["background"],
+                 fg=palette["secondary"], anchor="w").pack(anchor="w")
 
         buttons = tk.Frame(body, bg=palette["background"])
         buttons.grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))

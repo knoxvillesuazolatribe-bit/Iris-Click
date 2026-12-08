@@ -30,7 +30,13 @@ ROWS: list[list[tuple[str, str, int]]] = [
                                                               ("?", "?", 1), ("!", "!", 1)],
     [("Copy", "copy", 2), ("Paste", "paste", 2), ("-", "-", 1), ("Space", "space", 4),
      ("Move ↕", "move", 2), ("✕", "close", 1)],
+    # Keypress navigation: forms, menus and other apps without a physical keyboard.
+    [("Esc", "esc", 1), ("Tab", "tab", 1), ("⇧ Tab", "shift_tab", 1), ("←", "left", 1), ("↑", "up", 1),
+     ("↓", "down", 1), ("→", "right", 1), ("PgUp", "pageup", 1), ("PgDn", "pagedown", 1),
+     ("Switch window", "switch_window", 2), ("URL", "address_bar", 1)],
 ]
+NAV_PRESS = frozenset({"esc", "tab", "left", "up", "down", "right", "pageup", "pagedown"})
+NAV_HOTKEYS = {"shift_tab": ("shift", "tab"), "switch_window": ("alt", "tab"), "address_bar": ("ctrl", "l")}
 
 
 def key_action(key: str, caps: bool) -> tuple[str, tuple]:
@@ -38,8 +44,10 @@ def key_action(key: str, caps: bool) -> tuple[str, tuple]:
     or a keyboard-window action ("caps" / "move" / "close")."""
     if len(key) == 1 and key.isalpha():
         return "write", (key.upper() if caps else key.lower(),)
-    if key in ("backspace", "enter", "space"):
+    if key in ("backspace", "enter", "space") or key in NAV_PRESS:
         return "press", (key,)
+    if key in NAV_HOTKEYS:
+        return "hotkey", NAV_HOTKEYS[key]
     if key == "copy":
         return "hotkey", ("ctrl", "c")
     if key == "paste":
