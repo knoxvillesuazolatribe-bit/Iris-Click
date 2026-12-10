@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
   "download_url": "https://github.com/knoxvillesuazolatribe-bit/Iris-Click/releases/download/v1.0.0/IrisClick-Desktop-Setup.exe",
-  "notes": "Keypress navigation: say \"Tab\", \"Previous field\", \"Escape\", \"Arrow down 3 times\", \"Switch window\" or \"Address bar\", or use the new key row on the on-screen keyboard. Plus voice commands and dictation (say \"Open voice command\"), Tagalog phrases, soft chimes, Read it back and Scratch that; SOS also alerts IrisClick administrators.",
-  "sha256": "c1db089b8395a07a1de4ec2476a62014d46f3b8e20630284d49d018cf4ad7a0f"
+  "notes": "More accurate dictation: dictated words are now read by Whisper on your own computer, so English and Taglish are typed as spoken (the speech model, about 460 MB, downloads once the first time you dictate). Plus keypress navigation (\"Tab\", \"Escape\", \"Switch window\"), voice commands and dictation, Tagalog phrases, soft chimes, Read it back and Scratch that; SOS also alerts IrisClick administrators.",
+  "sha256": "6d4fc7bf5f5904343a50c116a024f5f9434aede3afe57225c58e7d37d7ceacb4"
 }
