@@ -29,6 +29,8 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from app.voice.commands import CAREFUL_PHRASES, typing_phrases
+from app.voice.room_noise import RoomNoise
+from app.voice.whisper_stt import pcm_to_float
 from app.voice.wake import DECOYS, DICTATION_ACTIONS, SLEEP_PHRASES, WAKE_PHRASES
 
 logger = logging.getLogger("irisclick.voice.recognizer")
@@ -129,6 +131,7 @@ class Recognizer:
         # just after a sentence still comes after that sentence's (re-read) words.
         self._dictation = dictation
         self._out: queue.Queue | None = None
+        self.room = RoomNoise()  # how noisy the room is, from the audio of the phrases spoken
         self._on_error = on_error or (lambda text: None)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -299,6 +302,12 @@ class Recognizer:
             logger.warning("Phrase audio is not available: Whisper dictation is off", exc_info=True)
             self._dictation = None
 
+    def remeasure(self) -> None:
+        """"Check microphone": the room and the user's loudness are measured again."""
+        self.room.reset()
+        if self._dictation is not None:
+            self._dictation.remeasure()
+
     @staticmethod
     def _phrase_audio(result) -> bytes:
         try:
@@ -321,14 +330,26 @@ class Recognizer:
         while True:
             heard, audio = self._out.get()
             try:
-                self._on_heard(self._reread(heard, audio))
+                checked = self._reread(heard, audio)
+                if checked is not None:
+                    self._on_heard(checked)
             except Exception:  # noqa: BLE001 - the next phrase must still be delivered
                 logger.exception("Could not hand over a phrase")
 
-    def _reread(self, heard: Heard, audio: bytes) -> Heard:
-        """Whisper's words for a dictated phrase; Windows' words when Whisper cannot read it."""
+    def _reread(self, heard: Heard, audio: bytes) -> Heard | None:
+        """Whisper's words for a dictated phrase; Windows' words when Whisper cannot read it.
+        A command is kept only if a voice is in its audio: noise that matched one is dropped (None)."""
         if not audio:
             return heard
+        try:
+            self.room.observe(pcm_to_float(audio))  # the room-noise meter (levels only, nothing kept)
+        except Exception:  # noqa: BLE001 - the meter is a hint, never a reason to lose a phrase
+            logger.warning("Could not measure the room", exc_info=True)
+        if heard.from_commands:
+            if self._dictation.has_speech(audio):
+                return heard
+            logger.info("A command matched noise, not a voice: ignored")  # never the words
+            return None
         read = self._dictation.transcribe(audio, heard.text)
         if read is None:
             return heard
@@ -482,8 +503,9 @@ class Recognizer:
             if from_commands and (text or "").strip().lower() not in CAREFUL_PHRASES:
                 confidence = max(confidence, 0.6)  # an exact command phrase matched in full
             # Commands stay Windows' exact match (fast and sure); dictated words are re-read by Whisper.
+            # A command's audio is only checked for a voice (noise once passed as "dictation off").
             audio = b""
-            if not from_commands and self._dictation is not None and self._typing:
+            if self._dictation is not None and (from_commands or self._typing):
                 audio = self._phrase_audio(result)
             self._emit(Heard(text or "", confidence, from_commands), audio)
         except Exception:  # noqa: BLE001

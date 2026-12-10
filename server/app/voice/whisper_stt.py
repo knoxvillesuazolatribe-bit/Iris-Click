@@ -27,6 +27,8 @@ from collections.abc import Callable
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from app.voice import clean_audio
+
 logger = logging.getLogger("irisclick.voice.whisper")
 
 ENGINE_ENV, MODEL_ENV, LANGUAGE_ENV, DEVICE_ENV = (
@@ -92,7 +94,8 @@ class WhisperDictation:
 
     def __init__(self, model: str | None = None, download_root: Path | str | None = None,
                  language: str | None = None, device: str | None = None,
-                 loader: Callable[..., object] | None = None, clock: Callable[[], float] = time.monotonic):
+                 loader: Callable[..., object] | None = None, clock: Callable[[], float] = time.monotonic,
+                 spans: clean_audio.SpanFinder | None = None):
         self.model_name = model or os.environ.get(MODEL_ENV, DEFAULT_MODEL)
         self.download_root = str(download_root) if download_root else None
         self.language = (language or os.environ.get(LANGUAGE_ENV, "en")).strip().lower()
@@ -104,6 +107,8 @@ class WhisperDictation:
         self._loading: threading.Thread | None = None
         self.failed: str | None = None       # why it is not available (for the log), else None
         self._average_s = 0.0                # how long a phrase takes, measured
+        self._spans = spans or clean_audio.silero_spans   # where someone speaks (voice activity)
+        self.speaker = clean_audio.SpeakerGate()          # keeps the voice at the microphone
 
     # ---- loading --------------------------------------------------------------------------
 
@@ -203,19 +208,38 @@ class WhisperDictation:
         logger.info("Whisper read a phrase (%d chars) in %.2f s", len(text), took)  # never the words
         return text, confidence
 
+    def has_speech(self, pcm: bytes) -> bool:
+        """True if a voice is in this audio (a command), not only noise. Needs no Whisper model."""
+        if not pcm:
+            return True
+        return clean_audio.has_speech(pcm_to_float(pcm), self._spans)
+
+    def remeasure(self) -> None:
+        """Forgets how loud the user speaks (new room, microphone or user); it is learned again."""
+        with self._lock:
+            self.speaker.reset()
+
     def _read(self, audio) -> tuple[str, float]:
+        audio = clean_audio.high_pass(audio)  # fan and air-conditioner rumble out, speech untouched
+        speech, loudest = self.speaker.select(audio, self._spans(audio))
+        if speech is None:  # noise, or only a voice far quieter than the user's: nothing typed
+            logger.info("Phrase not read: %s", self.speaker.dropped)  # levels only, never words
+            return "", 0.0
         language = None if self.language == "auto" else self.language
-        segments, info = self._run(audio, language)
+        segments, info = self._run(speech, language)
         if self.language == "auto" and info.language not in ("en", "tl"):
-            segments, info = self._run(audio, "en")  # only English or Tagalog are spoken to IrisClick
+            segments, info = self._run(speech, "en")  # only English or Tagalog are spoken to IrisClick
         kept = [s for s in segments if not (s.no_speech_prob > NO_SPEECH_DROP and s.avg_logprob < LOW_LOGPROB)]
-        return tidy("".join(s.text for s in kept)), confidence_of(kept)
+        text, confidence = tidy("".join(s.text for s in kept)), confidence_of(kept)
+        if letters(text) and confidence >= 0.5:
+            self.speaker.learn(loudest)  # how loud this user speaks, for the next phrases
+        return text, confidence
 
     def _run(self, audio, language):
+        # Voice activity already ran (clean_audio): only the speaker's speech reaches the model.
         segments, info = self._model.transcribe(
             audio, language=language, beam_size=1, without_timestamps=True,
-            condition_on_previous_text=False, initial_prompt=CONTEXT_PROMPT,
-            vad_filter=True, vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200})
+            condition_on_previous_text=False, initial_prompt=CONTEXT_PROMPT, vad_filter=False)
         return list(segments), info
 
 

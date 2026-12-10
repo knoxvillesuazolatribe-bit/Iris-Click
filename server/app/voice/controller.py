@@ -43,6 +43,10 @@ HOLD_S, CLOSING_S = 0.6, 1.5
 MUTED, STANDBY, COMMAND, DICTATING = "muted", "standby", "command", "dictating"  # states, for the control bar
 MIC_ON = "🎤 Voice commands on: say “Go to Facebook” or “Start typing”"
 ON_STANDBY = "Mic on, waiting: say “Voice command on”"
+# Room noise (room_noise.RoomNoise, measured on the phrases spoken): warned at most once a minute.
+NOISE_WARNING = "High room noise: speak closer to the microphone"
+NOISE_WARN_EVERY_S = 60.0
+CHECKING_MIC = "Checking the microphone: say “Testing one two three”"
 UNMUTE_FIRST = "Mic is muted: press Mic first"
 # The live dictation preview is refreshed at most this often (s), always with the latest words.
 PREVIEW_EVERY_S = 0.15
@@ -123,6 +127,9 @@ class VoiceController:
         self.typer = typer or VoiceTyper()
         self._directory = directory
         self._recognizer = recognizer_factory(self._heard, self._error)
+        self._mic_check: int | None = None   # "Check microphone": the room measurement it waits for
+        self._noise_seen = 0                 # the room measurement already acted on
+        self._noise_warned_at = float("-inf")
         self._recognizer.on_partial = self._partial
         self._clock = clock
         self._pending: queue.Queue[Heard | str] = queue.Queue()
@@ -389,6 +396,7 @@ class VoiceController:
                 self._not_a_command()
         if preview and self.listening and self.typing:
             self._show_preview(preview)
+        self._room_noise()
         if self.typing and self._clock() - self._last_speech > TYPING_IDLE_S:
             self._set_typing(False)
             self._tell("Voice typing off (no speech for a minute)", None, "Typing off: no speech for a minute")
@@ -396,6 +404,36 @@ class VoiceController:
             self._state_changed()
         elif self.listening and not self.typing and self._clock() - self._last_speech > ACTIVE_IDLE_S:
             self._sleep()
+
+    def check_mic(self) -> None:
+        """"Check microphone" (said, or the Voice Guide button): the room and the user's loudness are
+        measured again on the next phrase, and the result is shown."""
+        if self.muted:
+            self._tell("✖ Turn the Mic on first, then check it", False, "✕ Mic is off")
+            return
+        room = getattr(self._recognizer, "room", None)
+        remeasure = getattr(self._recognizer, "remeasure", None)
+        if room is None or remeasure is None:
+            self._tell("✖ The microphone check needs accurate dictation", False, "✕ No microphone check")
+            return
+        remeasure()
+        self._mic_check = room.version
+        self._tell(f"🎤 {CHECKING_MIC}", None, CHECKING_MIC)
+
+    def _room_noise(self) -> None:
+        """Reports a "Check microphone" result, and warns (at most once a minute) when the room is loud."""
+        room = getattr(self._recognizer, "room", None)
+        if room is None or self.muted or room.version == self._noise_seen:
+            return
+        self._noise_seen = room.version
+        if self._mic_check is not None:
+            self._mic_check = None
+            text = room.describe()
+            self._tell(f"{'⚠' if room.noisy else '✔'} {text}", not room.noisy, text)
+            return
+        if room.noisy and self._clock() - self._noise_warned_at >= NOISE_WARN_EVERY_S:
+            self._noise_warned_at = self._clock()
+            self._tell(f"⚠ {NOISE_WARNING}", None, NOISE_WARNING)
 
     def _wake_heard(self, heard: Heard) -> bool:
         """"Voice command on" / "off" from the wake and sleep listener. True if it did something."""
@@ -654,6 +692,8 @@ class VoiceController:
         elif action == cmd.STOP_TYPING:
             self._set_typing(False)
             self._valid("Voice typing off")
+        elif action == cmd.CHECK_MIC:
+            self.check_mic()
         elif action == cmd.SLEEP:
             self._sleep()
             return

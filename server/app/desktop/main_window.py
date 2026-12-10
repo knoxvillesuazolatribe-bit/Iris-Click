@@ -17,6 +17,7 @@ from app.desktop.system_tray import (
     BACK,
     DICTATE,
     FORWARD,
+    CHECK_MIC,
     HOME,
     KEYBOARD,
     NEXT_TAB,
@@ -145,7 +146,8 @@ class ControlBar:
         make_tool_window(self.win)
         self.guide = VoiceCheatSheet(
             self.win, {"background": BACKGROUND, "panel": PANEL, "text": TEXT, "secondary": SECONDARY,
-                       "primary": PRIMARY}, FONT, lambda: commands.put(TOGGLE_VOICE))
+                       "primary": PRIMARY}, FONT, lambda: commands.put(TOGGLE_VOICE),
+            on_check_mic=lambda: commands.put(CHECK_MIC))
         # Like the taskbar: maximised windows start below the bar, so address bars stay reachable.
         self._strip = appbar.reserve_top(toplevel_hwnd(self.win), screen_w, self._strip_height())
 

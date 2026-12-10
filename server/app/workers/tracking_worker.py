@@ -78,6 +78,7 @@ from app.desktop.system_tray import (
     RECENTER,
     TOGGLE_PREVIEW,
     TOGGLE_VOICE,
+    CHECK_MIC,
     DICTATE,
     VOICE,
     VOICE_CLEAR,
@@ -495,6 +496,9 @@ class TrackingWorker:
             elif command == VOICE:  # panel revision: voice commands standby / active
                 with contextlib.suppress(Exception):
                     self._extras.voice_pressed()
+            elif command == CHECK_MIC:  # Voice Guide: measure the room noise again
+                with contextlib.suppress(Exception):
+                    self._extras.voice.check_mic()
             elif command in (DICTATE, VOICE_SEND, VOICE_CLEAR):  # panel revision: the bar's voice buttons
                 with contextlib.suppress(Exception):
                     voice = self._extras.voice

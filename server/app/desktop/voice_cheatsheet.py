@@ -21,6 +21,7 @@ COMMAND_LINES = [
     ("Scroll up / Scroll down", "scrolls the page"),
     ("Click", "clicks at the cursor"),
     ("Type / Dictate on", "types what you say"),
+    ("Check microphone", "measures the room noise"),
     ("Voice command off / Close voice command", "back to standby"),
 ]
 # The control bar said aloud (in Voice: Command): the same as pressing the button, which lights up.
@@ -73,7 +74,7 @@ GAP_PX = 8
 
 class VoiceCheatSheet:
     def __init__(self, bar: tk.Toplevel, palette: dict[str, str], font: tuple,
-                 on_guidance: Callable[[], None]):
+                 on_guidance: Callable[[], None], on_check_mic: Callable[[], None] | None = None):
         self._bar = bar
         self.win = tk.Toplevel(bar, bg=palette["primary"])
         self.win.overrideredirect(True)
@@ -141,6 +142,8 @@ class VoiceCheatSheet:
             return made
 
         self.guidance = button("Spoken guidance: on", on_guidance)
+        if on_check_mic is not None:  # room noise measured again on the next phrase
+            button("Check microphone", on_check_mic)
         button("Close", self.hide)
         self.win.withdraw()
         make_tool_window(self.win)

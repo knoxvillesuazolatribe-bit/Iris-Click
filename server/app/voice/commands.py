@@ -28,6 +28,7 @@ START_TYPING, STOP_TYPING, SEND, CLEAR, NEW_LINE = "start_typing", "stop_typing"
 CLEAR_ALL, SCROLL_UP, SCROLL_DOWN, CLICK = "clear_all", "scroll_up", "scroll_down", "click"
 DELETE_WORD, BACKSPACE, SEARCH_LAST = "delete_word", "backspace", "search_last"
 READ_BACK = "read_back"  # reads the dictated message aloud"
+CHECK_MIC = "check_mic"  # measures the room noise again (room_noise) and says how clear the voice is
 WAKE, SLEEP = "wake", "sleep"  # voice control Standby -> Active, and back
 BAR, MIC_OFF = "bar", "mic_off"  # a control bar button said aloud; "Mic off"
 KEY = "key"  # keypress navigation: "Tab", "Escape", "Arrow down 3 times", "Switch window"
@@ -124,6 +125,8 @@ ACTIONS_COMMAND = {  # only while not typing: while typing these are ordinary wo
     "type": START_TYPING, "dictate": START_TYPING,
     "search it": SEARCH_LAST, "search for it": SEARCH_LAST, "google it": SEARCH_LAST,
     "mag scroll pataas": SCROLL_UP, "mag scroll pababa": SCROLL_DOWN,  # Tagalog
+    **{p: CHECK_MIC for p in ("check microphone", "check the microphone", "check mic", "test microphone",
+                              "test the microphone", "recalibrate mic", "recalibrate microphone")},
 }
 ACTIONS_TYPING = {
     "send": SEND, "send message": SEND, "send it": SEND, "press enter": SEND, "enter": SEND,
@@ -138,6 +141,8 @@ ACTIONS_TYPING = {
     "scratch that": CLEAR,
     "read it back": READ_BACK, "read it": READ_BACK, "read back": READ_BACK, "read my message": READ_BACK,
     "basahin": READ_BACK,
+    "check microphone": CHECK_MIC, "check the microphone": CHECK_MIC, "test microphone": CHECK_MIC,
+    "test the microphone": CHECK_MIC,  # also while dictating (tested 10 Dec: Dictate was on)
     "delete last word": DELETE_WORD, "delete the last word": DELETE_WORD, "delete word": DELETE_WORD,
     "backspace": BACKSPACE, "back space": BACKSPACE, "delete that": CLEAR, "new paragraph": NEW_LINE,
 }
@@ -307,7 +312,7 @@ def _action_label(action: str) -> str:
             SEND: "Sent (Enter)", CLEAR: "Last phrase cleared", CLEAR_ALL: "Message cleared",
             NEW_LINE: "New line", SCROLL_UP: "Scrolling up", SCROLL_DOWN: "Scrolling down",
             CLICK: "Clicked", DELETE_WORD: "Last word deleted", BACKSPACE: "Backspace",
-            SEARCH_LAST: "Searching", READ_BACK: "Reading it back",
+            SEARCH_LAST: "Searching", READ_BACK: "Reading it back", CHECK_MIC: "Checking the microphone",
             WAKE: "Voice commands on", SLEEP: "Voice on standby"}[action]
 
 
