@@ -143,6 +143,10 @@ class VoiceController:
     def _heard(self, heard: Heard) -> None:
         self._pending.put(heard)
 
+    def _closing_s(self) -> float:
+        """How long to wait for the last dictated sentence: longer while Whisper re-reads it."""
+        return CLOSING_S + float(getattr(self._recognizer, "dictation_delay_s", 0.0) or 0.0)
+
     def _error(self, text: str) -> None:
         self._pending.put(text)
 
@@ -201,7 +205,7 @@ class VoiceController:
         """To Standby. ``wait_for_last``: the sentence the sleep phrase ended may still be on its way."""
         self._closing_to_command = False
         if self.typing and wait_for_last:
-            self._closing_until = self._clock() + CLOSING_S  # the recogniser sleeps in _finish_closing
+            self._closing_until = self._clock() + self._closing_s()  # the recogniser sleeps in _finish_closing
             self.typing = False
         else:
             self._closing_until = self._clock()
@@ -278,7 +282,7 @@ class VoiceController:
         self._held = None
         self._dictate_off_at = self._last_valid = self._last_speech = self._clock()
         if wait_for_last:
-            self._closing_until, self._closing_to_command = self._clock() + CLOSING_S, True
+            self._closing_until, self._closing_to_command = self._clock() + self._closing_s(), True
             self.typing = False
         else:
             self._set_typing(False)
@@ -407,7 +411,7 @@ class VoiceController:
                 if self._heard_twice(action):
                     return True
                 if not (held and self._finish_spoken(action, held[0].text)):
-                    self._pending_action = (action, self._clock() + CLOSING_S)
+                    self._pending_action = (action, self._clock() + self._closing_s())
                 return True
             if held:  # the words before the phrase are still typed
                 self._type_before_sleep(held[0].text, always=True)
@@ -550,7 +554,7 @@ class VoiceController:
             self._last_speech = self._last_valid = self._clock()
         self._said = " ".join((heard.text or "").split())
         if (result.kind == cmd.INVALID and result.reason == "Dictate is already off"
-                and self._clock() - self._dictate_off_at < CLOSING_S + SAME_SPEECH_S):
+                and self._clock() - self._dictate_off_at < self._closing_s() + SAME_SPEECH_S):
             return result  # the same "Dictate off", also heard by the command grammar: already done
         if result.kind == cmd.INVALID:
             if result.name and not self.typing:

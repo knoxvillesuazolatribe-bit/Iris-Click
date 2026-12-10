@@ -12,12 +12,17 @@ A third, very small recogniser hears only the wake and sleep phrases (wake.py). 
 the only one running: the other two are switched off and hear nothing.
 
 Recognition runs on its own thread (SAPI events need a COM message loop there) and
-each result is handed to ``on_heard`` as a Heard tuple. Audio stays inside Windows:
-nothing is recorded, saved or sent. Needs comtypes (already installed with pyttsx3).
+each result is handed to ``on_heard`` as a Heard tuple. Audio stays on this computer:
+nothing is saved or sent. Needs comtypes (already installed with pyttsx3).
+
+Accurate dictation (whisper_stt): Windows still decides where a phrase starts and ends and whether
+it was a command; a dictated phrase's own audio, held in memory only, is re-read by Whisper on this
+computer, whose words are typed ("Hello" instead of "halo"). Without Whisper, Windows' words are typed.
 """
 
 import logging
 import os
+import queue
 import threading
 import time
 from collections.abc import Callable
@@ -49,8 +54,14 @@ PAUSE_ENV = "VOICE_PAUSE_MS"
 PAUSE_RANGE_MS = (200, 2000)
 # "Patient" pacing (Settings): people who speak slowly or pause to breathe are not cut into pieces.
 PATIENT_END_MS = 1500
+# With Whisper (accurate dictation) a phrase is read as a whole sentence, punctuation included, so a
+# short breath must not cut a sentence in two ("I will go. To the mall"): a slightly longer pause.
+WHISPER_END_MS = 600
 # How often the recogniser thread hands over SAPI's events (s): small, so results arrive at once.
 PUMP_EVERY_S = 0.01
+# Each dictated phrase's own audio is kept for Whisper in this format (SpeechAudioFormatType).
+SAFT_16KHZ_16BIT_MONO = 18
+SRAO_RETAIN_AUDIO = 1
 
 
 class Heard(NamedTuple):
@@ -61,13 +72,14 @@ class Heard(NamedTuple):
     wake: bool = False  # from the wake and sleep listener
 
 
-def dictation_pause_ms(patient: bool = False) -> int:
+def dictation_pause_ms(patient: bool = False, whisper: bool = False) -> int:
     if patient:
         return PATIENT_END_MS
+    default = WHISPER_END_MS if whisper else DICTATION_END_MS
     try:
-        value = int(os.environ.get(PAUSE_ENV, DICTATION_END_MS))
+        value = int(os.environ.get(PAUSE_ENV, default))
     except ValueError:
-        return DICTATION_END_MS
+        return default
     return min(max(value, PAUSE_RANGE_MS[0]), PAUSE_RANGE_MS[1])
 
 
@@ -109,9 +121,14 @@ def engine_confidence(info) -> float:
 
 class Recognizer:
     def __init__(self, on_heard: Callable[[Heard], None], on_error: Callable[[str], None] | None = None,
-                 audio_file: str | None = None):
+                 audio_file: str | None = None, dictation=None):
         self._audio_file = audio_file  # tests and checks only: a WAV file instead of the microphone
         self._on_heard = on_heard
+        # Accurate dictation (whisper_stt.WhisperDictation) or None: Windows' words are typed.
+        # With it, every result goes through one queue in the order it was heard, so a "Send" said
+        # just after a sentence still comes after that sentence's (re-read) words.
+        self._dictation = dictation
+        self._out: queue.Queue | None = None
         self._on_error = on_error or (lambda text: None)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -133,12 +150,19 @@ class Recognizer:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def dictation_delay_s(self) -> float:
+        """How much later dictated words arrive because Whisper re-reads them (0 without Whisper)."""
+        return self._dictation.expected_delay_s if self._dictation is not None else 0.0
+
     def start(self, phrases: list[str]) -> None:
         if self.running and self._stop.is_set():  # switched off a moment ago: let it finish first
             self._thread.join(2.0)
         if self.running:
             self.set_phrases(phrases)
             return
+        if self._dictation is not None:
+            self._dictation.load_async()  # ready by the first dictated phrase, usually
         self._phrases = list(phrases)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="irisclick-voice", daemon=True)
@@ -190,10 +214,13 @@ class Recognizer:
                 recognizer.AudioInput = inputs.Item(index)
                 self.microphone = names[index]
             try:  # how long a pause ends a dictated phrase
-                recognizer.SetPropertyNumber("ComplexResponseSpeed", dictation_pause_ms(self.patient))
+                recognizer.SetPropertyNumber("ComplexResponseSpeed",
+                                             dictation_pause_ms(self.patient, whisper=self._dictation is not None))
             except Exception:  # noqa: BLE001 - an older recogniser: keep its default
                 logger.info("Recogniser kept its own end-of-speech timing")
             context = recognizer.CreateRecoContext()
+            if self._dictation is not None:
+                self._retain_audio(cc, context)
             commands = context.CreateGrammar(CMD_GRAMMAR)
             dictation = context.CreateGrammar(DICTATION_GRAMMAR)
             dictation.DictationLoad("", 0)
@@ -260,6 +287,55 @@ class Recognizer:
         finally:
             self.free_listening = False
             comtypes.CoUninitialize()
+
+    def _retain_audio(self, cc, context) -> None:
+        """Keeps each phrase's audio (16 kHz mono PCM, from just before the first word) for Whisper."""
+        try:
+            audio_format = cc.CreateObject("SAPI.SpAudioFormat")
+            audio_format.Type = SAFT_16KHZ_16BIT_MONO
+            context.RetainedAudioFormat = audio_format
+            context.RetainedAudio = SRAO_RETAIN_AUDIO
+        except Exception:  # noqa: BLE001 - Windows' own words are typed instead
+            logger.warning("Phrase audio is not available: Whisper dictation is off", exc_info=True)
+            self._dictation = None
+
+    @staticmethod
+    def _phrase_audio(result) -> bytes:
+        try:
+            return bytes(result.Audio(0, -1).GetData())
+        except Exception:  # noqa: BLE001 - no audio kept for this result
+            return b""
+
+    def _emit(self, heard: Heard, audio: bytes = b"") -> None:
+        """Hands a result over: straight away, or (with Whisper) through the ordered queue."""
+        if self._dictation is None:
+            self._on_heard(heard)
+            return
+        with self._lock:
+            if self._out is None:
+                self._out = queue.Queue()
+                threading.Thread(target=self._deliver_in_order, name="irisclick-whisper", daemon=True).start()
+        self._out.put((heard, audio))
+
+    def _deliver_in_order(self) -> None:
+        while True:
+            heard, audio = self._out.get()
+            try:
+                self._on_heard(self._reread(heard, audio))
+            except Exception:  # noqa: BLE001 - the next phrase must still be delivered
+                logger.exception("Could not hand over a phrase")
+
+    def _reread(self, heard: Heard, audio: bytes) -> Heard:
+        """Whisper's words for a dictated phrase; Windows' words when Whisper cannot read it."""
+        if not audio:
+            return heard
+        read = self._dictation.transcribe(audio, heard.text)
+        if read is None:
+            return heard
+        text, confidence = read
+        if not text.strip():  # Whisper heard no speech: noise that Windows took for words
+            return heard._replace(text="", confidence=0.0)  # shown as "not recognised", never typed
+        return heard._replace(text=text, confidence=max(confidence, heard.confidence))
 
     def _apply_awake(self, recognizers: list) -> None:
         if self._audio_file:
@@ -369,7 +445,7 @@ class Recognizer:
             info = result.PhraseInfo
             text = (info.GetText(0, -1, True) or "").strip().lower()
             if text in WAKE_PHRASES or text in SLEEP_PHRASES or text in DICTATION_ACTIONS:  # decoys: nothing
-                self._on_heard(Heard(text, engine_confidence(info), True, wake=True))
+                self._emit(Heard(text, engine_confidence(info), True, wake=True))
         except Exception:  # noqa: BLE001
             logger.exception("Could not read a wake phrase result")
 
@@ -378,22 +454,24 @@ class Recognizer:
             info = result.PhraseInfo
             text = info.GetText(0, -1, True) or ""
             if text.strip() and not self._typing:
-                self._on_heard(Heard(text, engine_confidence(info), False, free=True))
+                self._emit(Heard(text, engine_confidence(info), False, free=True))
         except Exception:  # noqa: BLE001
             logger.exception("Could not read a free-speech result")
 
     def _deliver_unsure(self, result) -> None:
         """Speech that matched nothing well. While typing, the best guess at a sentence is still handed
         over (the classifier keeps or drops it); in command mode it is only "not a command"."""
-        text, confidence = "", 0.0
+        text, confidence, audio = "", 0.0, b""
         if self._typing:
             try:
                 info = result.PhraseInfo
                 if int(info.GrammarId) == DICTATION_GRAMMAR:
                     text, confidence = info.GetText(0, -1, True) or "", engine_confidence(info)
+                    if self._dictation is not None:  # Windows was unsure: Whisper may read it well
+                        audio = self._phrase_audio(result)
             except Exception:  # noqa: BLE001 - no words came with it
                 text = ""
-        self._on_heard(Heard(text, confidence, False))
+        self._emit(Heard(text, confidence, False), audio)
 
     def _deliver(self, result) -> None:
         try:
@@ -403,6 +481,10 @@ class Recognizer:
             from_commands = int(info.GrammarId) == CMD_GRAMMAR
             if from_commands and (text or "").strip().lower() not in CAREFUL_PHRASES:
                 confidence = max(confidence, 0.6)  # an exact command phrase matched in full
-            self._on_heard(Heard(text or "", confidence, from_commands))
+            # Commands stay Windows' exact match (fast and sure); dictated words are re-read by Whisper.
+            audio = b""
+            if not from_commands and self._dictation is not None and self._typing:
+                audio = self._phrase_audio(result)
+            self._emit(Heard(text or "", confidence, from_commands), audio)
         except Exception:  # noqa: BLE001
             logger.exception("Could not read a recognition result")
