@@ -35,8 +35,14 @@ class FakeModel:
         return iter(self.segments), SimpleNamespace(language=self.language)
 
 
+def all_speech(audio):
+    """Voice activity stand-in: the whole phrase is speech (real Silero is tested in test_voice_noise)."""
+    return [(0, len(audio))]
+
+
 def ready(model=None, **kw) -> WhisperDictation:
     model = model or FakeModel()
+    kw.setdefault("spans", all_speech)
     engine = WhisperDictation(loader=lambda *a, **k: model, **kw)
     assert engine.load()
     return engine
@@ -55,7 +61,8 @@ def test_context_prompt_and_voice_detection_are_used():
     ready(model).transcribe(ONE_SECOND)
     options = model.calls[-1]
     assert "Hello" in options["initial_prompt"] and "Kumusta" in options["initial_prompt"]
-    assert options["vad_filter"] is True and options["language"] == "en"
+    # Voice activity ran before (clean_audio), so the model's own filter is not run twice.
+    assert options["vad_filter"] is False and options["language"] == "en"
 
 
 def test_not_ready_or_odd_audio_means_windows_words():
@@ -117,7 +124,7 @@ def test_expected_delay_follows_measured_speed():
             clock["t"] += 2.0
             return super().transcribe(audio, **options)
 
-    engine = WhisperDictation(loader=lambda *a, **k: Slow(), clock=lambda: clock["t"])
+    engine = WhisperDictation(loader=lambda *a, **k: Slow(), clock=lambda: clock["t"], spans=all_speech)
     engine.load()
     engine.transcribe(ONE_SECOND)
     assert engine.expected_delay_s == pytest.approx(3.0)
@@ -172,6 +179,14 @@ class FakeDictation:
         self.read.append(heard)
         return self.reply
 
+    speech = True  # has_speech: a voice is in a command's audio
+
+    def has_speech(self, pcm):
+        return self.speech
+
+    def remeasure(self):
+        pass
+
 
 def collect(recognizer_dictation):
     heard, done = [], threading.Event()
@@ -218,7 +233,7 @@ def test_commands_are_never_reread():
     recognizer.set_typing(True)
     recognizer._deliver(result("next field", CMD_GRAMMAR))
     assert done.wait(2)
-    assert heard[0].text == "next field" and dictation.read == []
+    assert heard[0].text == "next field" and dictation.read == []  # only checked for a voice
 
 
 def test_whisper_unavailable_types_windows_words():

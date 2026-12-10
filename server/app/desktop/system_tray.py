@@ -34,6 +34,7 @@ VOICE = "voice"  # panel revision: the bar's Voice button (standby or active)
 DICTATE = "dictate"  # panel revision: start/stop typing what is said
 VOICE_SEND = "voice_send"  # panel revision: Enter in the focused app
 VOICE_CLEAR = "voice_clear"  # panel revision: remove the last dictated phrase
+CHECK_MIC = "check_mic"  # Voice Guide: measure the room noise again
 
 
 def _eye_icon(iris_colour: str) -> Image.Image:
