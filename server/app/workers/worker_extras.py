@@ -18,6 +18,8 @@ from app.workers.screenshot_capture import ScreenshotTaker
 from app.workers.virtual_keyboard import VirtualKeyboard
 from app.workers.worker_notes import WorkerNotes
 from app.voice.controller import VoiceController
+from app.voice.recognizer import Recognizer
+from app.voice.whisper_stt import shared_dictation
 
 
 VOICE_SCROLL_NOTCHES = 4  # one "Scroll down"
@@ -104,6 +106,9 @@ class WorkerExtras:
             speaking=lambda: speaking() or chimes.playing(),  # never listen to IrisClick's own sounds
             chime=chimes.play, read_aloud=read_aloud, pacing=lambda: comfort().voice_pacing,
             flash=flash, **({"bar": bar} if bar else {}),
+            # Accurate dictation: Whisper re-reads each dictated phrase on this computer (whisper_stt).
+            recognizer_factory=lambda heard, error: Recognizer(
+                heard, error, dictation=shared_dictation(STORAGE_DIR / "models")),
             scroll=lambda direction: post_wheel(screen_w // 2, screen_h // 2, VOICE_SCROLL_NOTCHES *
                                                 (WHEEL_DELTA if direction == "up" else -WHEEL_DELTA)))
         self.both = BothBlinkRouter(
