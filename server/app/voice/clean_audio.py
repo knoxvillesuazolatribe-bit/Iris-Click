@@ -35,6 +35,7 @@ PHRASE_GATE_DB = 20.0          # a whole phrase is dropped only if a tenth as lo
 LEARN_AFTER = 3                # phrases heard before a whole quiet phrase can be dropped
 LEARN_PHRASES = 7              # the user's usual loudness: the median of their recent phrases
 MIN_SPEECH_MS = 150            # shorter than this is a click or a bump, not a word
+PRE_ROLL_S, POST_ROLL_S = 0.35, 0.45   # kept before and after each stretch of speech
 SILENCE_DB = -90.0
 
 Span = tuple[int, int]
@@ -66,12 +67,123 @@ def high_pass(samples, cutoff_hz: float = HIGH_PASS_HZ):
 
 
 def silero_spans(samples) -> list[Span]:
-    """Where someone speaks (start, end in samples), by Silero voice activity detection."""
+    """Where someone speaks (start, end in samples), by Silero voice activity detection, padded
+    PRE_ROLL_S before and POST_ROLL_S after, so a soft first sound ("h" of "hello") and a soft
+    ending are never cut. Silero judges how likely the audio is a human voice, not its loudness."""
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     options = VadOptions(min_speech_duration_ms=MIN_SPEECH_MS, min_silence_duration_ms=300,
-                         speech_pad_ms=200)
-    return [(int(s["start"]), int(s["end"])) for s in get_speech_timestamps(samples, options)]
+                         speech_pad_ms=0)
+    found = [(int(s["start"]), int(s["end"])) for s in get_speech_timestamps(samples, options)]
+    return pad_spans(found, len(samples))
+
+
+def pad_spans(spans: list[Span], length: int, pre_s: float = 0.0, post_s: float = 0.0) -> list[Span]:
+    """Widens each span (PRE_ROLL_S / POST_ROLL_S by default) and joins the ones that then touch."""
+    pre = int((pre_s or PRE_ROLL_S) * SAMPLE_RATE)
+    post = int((post_s or POST_ROLL_S) * SAMPLE_RATE)
+    merged: list[list[int]] = []
+    for a, b in sorted(spans):
+        a, b = max(0, a - pre), min(length, b + post)
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
+# --- Gentle denoising -------------------------------------------------------------------------
+FRAME, HOP = 512, 128          # 32 ms frames, 8 ms apart
+QUIET_SHARE = 0.2              # the quietest fifth of a phrase's frames is taken as room noise
+
+
+def _stft(samples):
+    import numpy as np
+
+    window = np.hanning(FRAME).astype("float32")
+    padded = np.concatenate([np.zeros(FRAME, "float32"), samples.astype("float32"), np.zeros(FRAME, "float32")])
+    count = 1 + (len(padded) - FRAME) // HOP
+    idx = np.arange(FRAME)[None, :] + HOP * np.arange(count)[:, None]
+    return np.fft.rfft(padded[idx] * window, axis=1), window, len(padded)
+
+
+def _istft(spectrum, window, length: int, original: int):
+    import numpy as np
+
+    frames = np.fft.irfft(spectrum, FRAME, axis=1) * window
+    out = np.zeros(length, "float64")
+    norm = np.zeros(length, "float64")
+    for i, frame in enumerate(frames):
+        out[i * HOP:i * HOP + FRAME] += frame
+        norm[i * HOP:i * HOP + FRAME] += window ** 2
+    out /= np.maximum(norm, 1e-8)
+    return out[FRAME:FRAME + original].astype("float32")
+
+
+class NoiseProfile:
+    """The room's noise spectrum, kept up to date phrase after phrase (a fan turned on is followed
+    within a few phrases), from each phrase's quietest frames."""
+
+    def __init__(self, rate: float = 0.3):
+        self.rate = rate
+        self.psd = None
+
+    def reset(self) -> None:
+        self.psd = None
+
+    def update(self, psd):
+        if self.psd is None or len(self.psd) != len(psd):
+            self.psd = psd
+        else:
+            self.psd = (1 - self.rate) * self.psd + self.rate * psd
+        return self.psd
+
+
+def denoise(samples, profile: NoiseProfile | None = None, reduction: float = 0.8):
+    """Removes most (``reduction``, 80%) of the steady room noise and none of the voice: a soft
+    spectral gate, never a full cut, so the voice does not sound watery to the recogniser."""
+    import numpy as np
+
+    if len(samples) < FRAME * 2:
+        return samples
+    spectrum, window, length = _stft(samples)
+    power = np.abs(spectrum) ** 2
+    frame_power = power.sum(axis=1)
+    quiet = frame_power <= np.quantile(frame_power, QUIET_SHARE)
+    noise = power[quiet].mean(axis=0) if quiet.any() else power.min(axis=0)
+    if profile is not None:
+        noise = profile.update(noise)
+    gain = np.clip(1.0 - 1.5 * noise[None, :] / np.maximum(power, 1e-12), 0.0, 1.0)
+    # smoothing over neighbouring frames and frequencies: no "musical" chirps
+    kernel = np.ones(3) / 3
+    gain = np.apply_along_axis(lambda g: np.convolve(g, kernel, mode="same"), 0, gain)
+    gain = np.apply_along_axis(lambda g: np.convolve(g, kernel, mode="same"), 1, gain)
+    floor = 1.0 - reduction
+    return _istft(spectrum * (floor + (1.0 - floor) * gain), window, length, len(samples))
+
+
+# --- Automatic gain ---------------------------------------------------------------------------
+AGC_TARGET_DB = -16.0          # speech level given to the recogniser (between -18 and -14 dBFS)
+AGC_MAX_GAIN_DB = 30.0         # a whisper is raised at most this much (noise would come up too)
+LIMIT = 0.89                   # -1 dBFS: peaks above are softly limited, never clipped
+
+
+def normalize(samples, spans: list[Span]):
+    """Brings the speech to AGC_TARGET_DB, so a soft and a loud speaker are read alike."""
+    import numpy as np
+
+    speech = np.concatenate([samples[a:b] for a, b in spans]) if spans else samples
+    level = level_db(speech)
+    if level <= SILENCE_DB:
+        return samples
+    gain = 10 ** (min(AGC_TARGET_DB - level, AGC_MAX_GAIN_DB) / 20)
+    out = samples * gain
+    over = np.abs(out) > LIMIT * 0.7
+    if over.any():  # soft knee from -4 dBFS: peaks bend towards LIMIT instead of clipping
+        knee = LIMIT * 0.7
+        out = out.copy()
+        out[over] = np.sign(out[over]) * (knee + (LIMIT - knee) * np.tanh((np.abs(out[over]) - knee) / (LIMIT - knee)))
+    return out.astype("float32")
 
 
 def gate_db() -> float:

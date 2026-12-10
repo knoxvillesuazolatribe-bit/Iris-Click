@@ -371,7 +371,10 @@ class VoiceController:
                 self._tell(f"✖ {item}", False, f"✕ {item}")
                 preview = None
             elif self.muted or self._speaking():
-                continue  # muted, or IrisClick's own voice: not the user
+                # muted, or IrisClick's own voice: not the user. Logged (no words) so a deaf mic can be traced.
+                logger.info("Heard while %s: ignored (%d chars)",
+                            "muted" if self.muted else "IrisClick was speaking", len(item.text))
+                continue
             elif item.wake:
                 if self._wake_heard(item):
                     preview = None
@@ -438,6 +441,8 @@ class VoiceController:
     def _wake_heard(self, heard: Heard) -> bool:
         """"Voice command on" / "off" from the wake and sleep listener. True if it did something."""
         if heard.confidence < min_score():
+            logger.info("Wake phrase below the threshold: %s at %.2f (needs %.2f)",
+                        heard.text, heard.confidence, min_score())  # fixed phrases only, never dictation
             return False
         action = DICTATION_ACTIONS.get(heard.text)
         if action:

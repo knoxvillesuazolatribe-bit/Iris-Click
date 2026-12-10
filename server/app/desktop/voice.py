@@ -35,11 +35,14 @@ def _prepare_natural_voice() -> None:
 
 # A heard phrase is delivered a moment after it ends: guidance still counts as playing this long (s).
 ECHO_S = 1.2
+# Guidance "speaking" this long is stuck (the mic ignores the user meanwhile): logged once (s).
+STUCK_S = 30.0
 
 
 class Speaker:
     def __init__(self):
         self._busy, self._ended = False, float("-inf")
+        self._busy_since, self._stuck_logged = float("inf"), False
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="voice", daemon=True)
         self.available = True
@@ -50,13 +53,20 @@ class Speaker:
 
     def playing(self) -> bool:
         """Guidance is being spoken, or was a moment ago: voice commands must not listen to it."""
-        return self._busy or time.monotonic() - self._ended < ECHO_S
+        now = time.monotonic()
+        if self._busy and now - self._busy_since > STUCK_S and not self._stuck_logged:
+            self._stuck_logged = True
+            logger.warning("Voice guidance still speaking after %.0f s: voice commands are not heard meanwhile",
+                           now - self._busy_since)
+        return self._busy or now - self._ended < ECHO_S
 
     def say(self, text: str):
         # Only the newest instruction matters; drop anything not yet spoken.
         while not self._lines.empty():
             self._lines.get_nowait()
         if self.available:  # playing() from now, not only once the thread starts: no gap for the mic
+            if not self._busy:
+                self._busy_since, self._stuck_logged = time.monotonic(), False
             self._busy = True
         self._lines.put(text)
 

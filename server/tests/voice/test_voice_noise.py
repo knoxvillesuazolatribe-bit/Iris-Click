@@ -391,3 +391,190 @@ def test_check_microphone_with_the_mic_off_asks_to_turn_it_on():
     controller.muted = True
     controller.check_mic()
     assert recognizer.remeasured == 0 and "Turn the Mic on" in told[-1]
+
+
+# ---- precision upgrade (11 Dec): padding, gentle denoise, automatic gain, wake confirmation ---
+
+def test_speech_is_padded_more_before_and_after_so_first_and_last_sounds_stay():
+    assert clean_audio.pad_spans([(16000, 32000)], 64000) == [(16000 - 5600, 32000 + 7200)]  # 0.35 / 0.45 s
+    assert clean_audio.pad_spans([(8000, 9000), (16000, 17000)], 64000) == [(2400, 24200)]  # joined
+    assert clean_audio.pad_spans([(1000, 63000)], 64000) == [(0, 64000)]  # never past the audio
+
+
+def test_silero_spans_start_well_before_the_first_word():
+    voice = with_pauses(speech(), seconds=1.0)
+    first = clean_audio.silero_spans(voice)[0][0]
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    onset = get_speech_timestamps(voice, VadOptions(speech_pad_ms=0))[0]["start"]
+    assert onset - first >= int(0.34 * SR) or first == 0
+
+
+def test_denoise_lowers_steady_noise_but_never_removes_it_all():
+    noise = at_snr(fan(SR * 3), speech(), 10)
+    out = clean_audio.denoise(noise)
+    drop = 20 * np.log10(rms(noise) / rms(out))
+    assert 6 < drop <= 15  # most of it out, a floor left: 80% at most, so voices never sound watery
+
+
+def test_denoise_keeps_the_voice_level():
+    voice = with_pauses(speech(), seconds=0.5)
+    noisy = voice + at_snr(fan(len(voice)), voice, 15)
+    out = clean_audio.denoise(noisy)
+    spans = silero_spans(voice)
+    before = level_db(np.concatenate([noisy[a:b] for a, b in spans]))
+    after = level_db(np.concatenate([out[a:b] for a, b in spans]))
+    assert abs(before - after) < 2.5
+
+
+def test_the_noise_profile_follows_the_room():
+    profile = clean_audio.NoiseProfile(rate=0.5)
+    first = profile.update(np.ones(4))
+    assert np.allclose(first, 1)
+    assert np.allclose(profile.update(np.full(4, 3.0)), 2.0)
+    profile.reset()
+    assert profile.psd is None
+
+
+def test_automatic_gain_brings_a_soft_voice_to_the_target_without_clipping():
+    soft = speech() * 10 ** ((-45 - level_db(speech())) / 20)
+    out = clean_audio.normalize(soft, silero_spans(soft))
+    assert abs(level_db(np.concatenate([out[a:b] for a, b in silero_spans(soft)])) - clean_audio.AGC_TARGET_DB) < 1.5
+    loud = speech() * 8
+    assert np.abs(clean_audio.normalize(loud, [(0, len(loud))])).max() <= clean_audio.LIMIT + 1e-6
+
+
+def test_automatic_gain_never_raises_silence_into_noise():
+    silent = np.zeros(SR, "float32")
+    assert np.array_equal(clean_audio.normalize(silent, []), silent)
+    hiss = RNG.normal(size=SR).astype("float32") * 1e-4
+    assert level_db(clean_audio.normalize(hiss, [(0, SR)])) <= level_db(hiss) + clean_audio.AGC_MAX_GAIN_DB + 0.1
+
+
+def test_denoise_and_gain_can_be_switched_off(monkeypatch):
+    monkeypatch.setenv("VOICE_DENOISE", "off")
+    monkeypatch.setenv("VOICE_AGC", "0")
+    dictation = WhisperDictation(loader=lambda *a, **k: None)
+    assert not dictation.denoise_on and not dictation.agc_on
+    monkeypatch.delenv("VOICE_DENOISE")
+    monkeypatch.delenv("VOICE_AGC")
+    default = WhisperDictation(loader=lambda *a, **k: None)
+    assert default.denoise_on and not default.agc_on  # gain made dictation worse with voices in the room
+
+
+class WakeDictation(Dictation):
+    def __init__(self, speech_found, confirms, ready=True):
+        super().__init__(speech_found)
+        self.confirms, self.asked, self.ready, self.rivals = confirms, 0, ready, ()
+
+    def pick(self, pcm, phrases, at_least=0.0):
+        """``confirms``: True = hears the first phrase, False = none, or a phrase it hears instead."""
+        self.asked += 1
+        self.rivals = tuple(phrases)
+        if self.confirms is True:
+            return phrases[0]
+        return self.confirms or None
+
+
+def wake_result(text, confidence_class):
+    info = SimpleNamespace(GetText=lambda *a: text, Rule=SimpleNamespace(Confidence=confidence_class))
+    audio = pcm(speech())
+    return SimpleNamespace(PhraseInfo=info, Audio=lambda *a: SimpleNamespace(GetData=lambda: audio))
+
+
+def deliver_wake(dictation, unsure, confidence_class=1):
+    heard: list[Heard] = []
+    recognizer = Recognizer(heard.append, dictation=dictation)
+    recognizer._deliver_wake(wake_result("voice command on", confidence_class), unsure=unsure)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not heard:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    return heard
+
+
+def test_a_soft_wake_phrase_windows_was_unsure_of_is_confirmed_by_whisper():
+    from app.voice.wake import min_score
+    dictation = WakeDictation(speech_found=True, confirms=True)
+    heard = deliver_wake(dictation, unsure=True)
+    assert [h.text for h in heard] == ["voice command on"] and heard[0].wake
+    assert heard[0].confidence >= min_score() and dictation.asked == 1
+
+
+def test_an_unsure_wake_phrase_whisper_does_not_hear_is_dropped():
+    assert deliver_wake(WakeDictation(speech_found=True, confirms=False), unsure=True) == []
+
+
+def test_a_sure_wake_or_sleep_phrase_whisper_hears_differently_is_dropped():
+    # measured 11 Dec: speech in fan noise was taken for "voice command off" at 0.94
+    dictation = WakeDictation(speech_found=True, confirms=False)
+    assert deliver_wake(dictation, unsure=False, confidence_class=1) == []
+    assert "voice command off" in dictation.rivals  # Whisper chooses among the listener's phrases
+
+
+def test_before_whisper_is_loaded_windows_decides_alone():
+    dictation = WakeDictation(speech_found=True, confirms=False, ready=False)
+    assert deliver_wake(dictation, unsure=False, confidence_class=1) and dictation.asked == 0
+
+
+def deliver_command(dictation, text):
+    heard: list[Heard] = []
+    recognizer = Recognizer(heard.append, dictation=dictation)
+    recognizer.set_phrases(["send", "scroll down", "microphone off"])
+    recognizer._deliver(command_result(text))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not heard:
+        time.sleep(0.01)
+    time.sleep(0.1)
+    return heard
+
+
+@pytest.mark.parametrize("text", ["send", "microphone off"])
+def test_a_careful_command_whisper_cannot_read_stays_as_windows_heard_it(text):
+    # measured 11 Dec: Whisper read a noisy "next tab" as "next time": no command, so Windows decides
+    dictation = WakeDictation(speech_found=True, confirms=False)
+    assert [h.text for h in deliver_command(dictation, text)] == [text] and dictation.asked == 1
+
+
+def test_a_careful_command_matched_by_noise_is_dropped():
+    assert deliver_command(WakeDictation(speech_found=False, confirms=True), "send") == []
+
+
+def test_a_careful_command_whisper_hears_is_kept():
+    assert deliver_command(WakeDictation(speech_found=True, confirms=True), "send")
+
+
+def test_an_ordinary_command_is_not_slowed_by_whisper():
+    dictation = WakeDictation(speech_found=True, confirms=False)
+    assert deliver_command(dictation, "scroll down") and dictation.asked == 0
+
+
+def test_a_wake_phrase_matched_by_noise_is_dropped():
+    assert deliver_wake(WakeDictation(speech_found=False, confirms=True), unsure=False) == []
+
+
+def test_microphone_health_is_logged_at_most_every_half_minute(caplog):
+    recognizer = Recognizer(lambda h: None)
+    with caplog.at_level("INFO", logger="irisclick.voice.recognizer"):
+        for _ in range(5):
+            recognizer._health("interference_4", "Microphone interference: too quiet")
+    assert caplog.text.count("too quiet") == 1
+
+
+def test_whisper_corrects_a_sleep_phrase_windows_heard_in_fan_noise():
+    # measured 11 Dec: "voice command on" in fan / air-conditioner noise was "voice command off" (0.95)
+    heard: list[Heard] = []
+    recognizer = Recognizer(heard.append, dictation=WakeDictation(speech_found=True, confirms="voice command on"))
+    recognizer._deliver_wake(wake_result("voice command off", 1))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not heard:
+        time.sleep(0.01)
+    assert [h.text for h in heard] == ["voice command on"]
+
+
+def test_a_decoy_whisper_hears_is_not_a_wake():
+    assert deliver_wake(WakeDictation(speech_found=True, confirms="voice command"), unsure=False) == []
+
+
+def test_whisper_corrects_a_careful_command():
+    heard = deliver_command(WakeDictation(speech_found=True, confirms="scroll down"), "send")
+    assert [h.text for h in heard] == ["scroll down"]

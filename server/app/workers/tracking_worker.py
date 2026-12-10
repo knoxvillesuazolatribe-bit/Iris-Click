@@ -111,6 +111,7 @@ except Exception:  # noqa: BLE001
 
 TICK_MS = 20
 STOP_CHECK_EVERY_TICKS = 25
+VOICE_ERROR_LOG_EVERY_S = 60.0  # a failing voice step is logged, at most once a minute
 TOPMOST_EVERY_TICKS = 100
 LOCAL_TARGETS_EVERY_TICKS = 50
 CAMERA_RETRY_S = 3.0
@@ -549,8 +550,13 @@ class TrackingWorker:
 
     def _step(self):
         self._handle_commands()
-        with contextlib.suppress(Exception):  # panel revision: act on what the microphone heard
+        try:  # panel revision: act on what the microphone heard
             self._extras.voice_tick()
+        except Exception:  # noqa: BLE001 - never stops tracking, but is logged (tested 11 Dec: a silent mic)
+            now = time.monotonic()
+            if now - getattr(self, "_voice_error_at", float("-inf")) >= VOICE_ERROR_LOG_EVERY_S:
+                self._voice_error_at = now
+                logger.exception("Voice step failed")
         with contextlib.suppress(Exception):  # panel revision: low-latency edge scroll between frames
             self._extras.scroll_tick(time.monotonic())
         if self._quitting:

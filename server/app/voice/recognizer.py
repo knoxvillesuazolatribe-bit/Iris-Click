@@ -30,8 +30,8 @@ from typing import NamedTuple
 
 from app.voice.commands import CAREFUL_PHRASES, typing_phrases
 from app.voice.room_noise import RoomNoise
-from app.voice.whisper_stt import pcm_to_float
-from app.voice.wake import DECOYS, DICTATION_ACTIONS, SLEEP_PHRASES, WAKE_PHRASES
+from app.voice.whisper_stt import CORRECT_MATCH, pcm_to_float
+from app.voice.wake import DECOYS, DICTATION_ACTIONS, SLEEP_PHRASES, WAKE_PHRASES, min_score
 
 logger = logging.getLogger("irisclick.voice.recognizer")
 
@@ -42,6 +42,18 @@ CMD_GRAMMAR, DICTATION_GRAMMAR = 1, 2
 SRSActive, SRSInactiveWithPurge = 1, 3  # recogniser on; off, with anything it was still hearing thrown away
 # Silence (ms) that ends a wake or sleep phrase: well before dictation's pause, so sleep comes first.
 WAKE_END_MS = 150
+# Live-microphone health in the log (tested 11 Dec: "Voice command on" was not heard and nothing was
+# logged). At most one line per kind this often (s): sound reaching the wake listener, interference.
+HEALTH_LOG_EVERY_S = 30.0
+WAKE_RIVALS = (*WAKE_PHRASES, *SLEEP_PHRASES, *DICTATION_ACTIONS, *DECOYS)
+TAGALOG_WORDS = frozenset({"buksan", "patayin", "magsulat", "basahin", "paki", "ang", "mo"})
+
+
+def is_careful(text: str) -> bool:
+    """Commands that act on the user's app or turn something off: Whisper checks them."""
+    return text in CAREFUL_PHRASES or text.endswith(" off") or text.startswith("send")
+INTERFERENCE = {0: "none", 1: "noise", 2: "no signal", 3: "too loud", 4: "too quiet", 5: "too fast",
+                6: "too slow"}
 DEVICE_CHECK_S = 3.0  # how often to check that the microphone is still connected
 # SAPI's confidence classes (SpeechEngineConfidence) mapped onto 0..1 for the classifier.
 CONFIDENCE = {-1: 0.2, 0: 0.6, 1: 0.9}
@@ -345,11 +357,10 @@ class Recognizer:
             self.room.observe(pcm_to_float(audio))  # the room-noise meter (levels only, nothing kept)
         except Exception:  # noqa: BLE001 - the meter is a hint, never a reason to lose a phrase
             logger.warning("Could not measure the room", exc_info=True)
+        if heard.wake:
+            return self._check_wake(heard, audio)
         if heard.from_commands:
-            if self._dictation.has_speech(audio):
-                return heard
-            logger.info("A command matched noise, not a voice: ignored")  # never the words
-            return None
+            return self._check_command(heard, audio)
         read = self._dictation.transcribe(audio, heard.text)
         if read is None:
             return heard
@@ -357,6 +368,49 @@ class Recognizer:
         if not text.strip():  # Whisper heard no speech: noise that Windows took for words
             return heard._replace(text="", confidence=0.0)  # shown as "not recognised", never typed
         return heard._replace(text=text, confidence=max(confidence, heard.confidence))
+
+    def _check_wake(self, heard: Heard, audio: bytes) -> Heard | None:
+        """A wake or sleep phrase needs a voice in its audio and, once Whisper is loaded, Whisper
+        must hear the same phrase. Measured 11 Dec: Windows took speech in fan noise for "voice
+        command off" (0.94), and rated a soft "Voice command on" "too quiet" (rejected)."""
+        if not self._dictation.has_speech(audio):
+            logger.info("A wake phrase matched noise, not a voice: ignored")
+            return None
+        if not self._needs_whisper(heard.text):
+            return heard
+        chosen = self._dictation.pick(audio, (heard.text, *WAKE_RIVALS))
+        if chosen is None or chosen in DECOYS:
+            logger.info("Wake phrase not confirmed by Whisper (Windows score %.2f): ignored", heard.confidence)
+            return None
+        if chosen != heard.text:  # fixed phrases only, never dictation
+            logger.info("Whisper corrected the wake listener: %s -> %s", heard.text, chosen)
+        elif heard.confidence < min_score():
+            logger.info("Wake phrase confirmed by Whisper (Windows score %.2f)", heard.confidence)
+        return heard._replace(text=chosen, confidence=max(heard.confidence, min_score()))
+
+    def _check_command(self, heard: Heard, audio: bytes) -> Heard | None:
+        """A command needs a voice in its audio; a careful one (send, click, "... off") also needs
+        Whisper to hear it, not another command, once Whisper is loaded."""
+        if not self._dictation.has_speech(audio):
+            logger.info("A command matched noise, not a voice: ignored")  # never the words
+            return None
+        text = heard.text.strip().lower()
+        if not (is_careful(text) and self._needs_whisper(text)):
+            return heard
+        with self._lock:
+            rivals = typing_phrases() if self._typing else list(self._phrases)
+        chosen = self._dictation.pick(audio, (text, *rivals), at_least=CORRECT_MATCH)
+        if chosen is None or chosen == text:
+            # Whisper heard no command clearly (measured 11 Dec: "next tab" read as "next time" in
+            # noise): Windows' command stands, as before this check.
+            return heard
+        logger.info("Whisper corrected a command (%d -> %d chars)", len(text), len(chosen))
+        return heard._replace(text=chosen)
+
+    def _needs_whisper(self, text: str) -> bool:
+        """Whisper checks the phrase when it is loaded, and the phrase is English."""
+        return bool(getattr(self._dictation, "ready", False)) and not any(
+            word in text.split() for word in TAGALOG_WORDS)
 
     def _apply_awake(self, recognizers: list) -> None:
         if self._audio_file:
@@ -379,6 +433,8 @@ class Recognizer:
             for name in ("ResponseSpeed", "ComplexResponseSpeed"):
                 recognizer.SetPropertyNumber(name, WAKE_END_MS)
             context = recognizer.CreateRecoContext()
+            if self._dictation is not None:  # a wake phrase Windows was unsure of is checked by Whisper
+                self._retain_audio(cc, context)
             grammar = context.CreateGrammar(CMD_GRAMMAR)
             rule = grammar.Rules.Add("wake", SRATopLevel | SRADynamic, 0)
             for phrase in (*WAKE_PHRASES, *SLEEP_PHRASES, *DICTATION_ACTIONS, *DECOYS):
@@ -389,6 +445,16 @@ class Recognizer:
             class WakeSink:
                 def _ISpeechRecoContextEvents_Recognition(self, _stream, _position, _kind, result):
                     outer._deliver_wake(result)
+
+                def _ISpeechRecoContextEvents_FalseRecognition(self, _stream, _position, result):
+                    outer._deliver_wake(result, unsure=True)
+
+                def _ISpeechRecoContextEvents_SoundStart(self, _stream, _position):
+                    outer._health("wake_sound", "Wake listener: sound from the microphone")
+
+                def _ISpeechRecoContextEvents_Interference(self, _stream, _position, interference):
+                    outer._health(f"interference_{interference}", "Microphone interference: "
+                                  + INTERFERENCE.get(int(interference), str(interference)))
 
             connection = cc.GetEvents(context, WakeSink(), interface=speech_lib._ISpeechRecoContextEvents)
             grammar.CmdSetRuleState("wake", SGDSActive)
@@ -461,12 +527,30 @@ class Recognizer:
         except Exception:  # noqa: BLE001 - a preview must never stop recognition
             pass
 
-    def _deliver_wake(self, result) -> None:
+    def _health(self, kind: str, message: str) -> None:
+        """Logs how the live microphone is doing, each kind at most every HEALTH_LOG_EVERY_S."""
+        now = time.monotonic()
+        seen = self.__dict__.setdefault("_health_at", {})
+        if now - seen.get(kind, float("-inf")) >= HEALTH_LOG_EVERY_S:
+            seen[kind] = now
+            logger.info(message)
+
+    def _deliver_wake(self, result, unsure: bool = False) -> None:
+        """A wake or sleep phrase. ``unsure``: Windows rejected it (often a soft voice, "too quiet");
+        it is passed on with its own low score and its audio, for Whisper to confirm (_check_wake)."""
         try:
             info = result.PhraseInfo
-            text = (info.GetText(0, -1, True) or "").strip().lower()
+            text = (info.GetText(0, -1, True) or "").strip().lower() if info is not None else ""
             if text in WAKE_PHRASES or text in SLEEP_PHRASES or text in DICTATION_ACTIONS:  # decoys: nothing
-                self._emit(Heard(text, engine_confidence(info), True, wake=True))
+                audio = self._phrase_audio(result) if self._dictation is not None else b""
+                confidence = engine_confidence(info)
+                if unsure:
+                    confidence = min(confidence, min_score() - 0.01)
+                self._emit(Heard(text, confidence, True, wake=True), audio)
+            elif unsure:
+                self._health("wake_unsure", "Wake listener: heard speech it could not match")
+            else:
+                self._health("wake_decoy", "Wake listener: a look-alike phrase, ignored")
         except Exception:  # noqa: BLE001
             logger.exception("Could not read a wake phrase result")
 

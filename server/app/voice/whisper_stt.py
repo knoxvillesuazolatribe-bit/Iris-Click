@@ -89,6 +89,21 @@ def confidence_of(segments: list) -> float:
     return max(0.0, min(1.0, math.exp(mean)))
 
 
+WAKE_MATCH = 0.8      # how alike Whisper's words and a phrase must be (letters only)
+CORRECT_MATCH = 0.9   # to replace a command Windows heard by another one, Whisper must be this close
+DENOISE_ENV, DENOISE_DEFAULT = "VOICE_DENOISE", True   # gentle denoise before voice activity
+# Automatic gain before Whisper reads dictation. Measured 11 Dec (TTS speech + synthetic noise,
+# word error rate): no gain in clean, soft or fan noise, and a much worse one with a TV or people
+# talking in the room (60% -> 93%: it raises their voices too). Off; the wake and careful-command
+# check (pick) still levels its short clip, where a soft voice was the problem.
+AGC_ENV, AGC_DEFAULT = "VOICE_AGC", False
+
+
+def _switch(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    return default if not value else value not in ("0", "off", "false", "no")
+
+
 class WhisperDictation:
     """Loads the model on a background thread; ``transcribe`` reads one phrase."""
 
@@ -109,6 +124,9 @@ class WhisperDictation:
         self._average_s = 0.0                # how long a phrase takes, measured
         self._spans = spans or clean_audio.silero_spans   # where someone speaks (voice activity)
         self.speaker = clean_audio.SpeakerGate()          # keeps the voice at the microphone
+        self.noise = clean_audio.NoiseProfile()           # the room's noise, followed phrase by phrase
+        self.denoise_on = _switch(DENOISE_ENV, DENOISE_DEFAULT)
+        self.agc_on = _switch(AGC_ENV, AGC_DEFAULT)
 
     # ---- loading --------------------------------------------------------------------------
 
@@ -208,6 +226,40 @@ class WhisperDictation:
         logger.info("Whisper read a phrase (%d chars) in %.2f s", len(text), took)  # never the words
         return text, confidence
 
+    def confirm(self, pcm: bytes, phrase: str, rivals=()) -> bool:
+        """True if Whisper hears ``phrase`` and no rival fits better (see ``pick``)."""
+        chosen = self.pick(pcm, (phrase, *rivals))
+        return chosen is not None and letters(chosen) == letters(phrase)
+
+    def pick(self, pcm: bytes, phrases, at_least: float = 0.0) -> str | None:
+        """Which of ``phrases`` (one grammar's phrases) Whisper hears in this short audio, or None
+        when it hears none of them closely. Measured 11 Dec: in fan and air-conditioner noise
+        Windows took "voice command on" for "voice command off" (0.95) every time; Whisper read
+        "voice command on" every time. The audio is brought to a normal level first (a soft voice
+        Windows rated "too quiet"). Never prompted with a phrase, so it cannot be talked into one."""
+        if self._model is None or not pcm:
+            return None
+        try:
+            audio = clean_audio.high_pass(pcm_to_float(pcm))
+            if self.denoise_on:
+                audio = clean_audio.denoise(audio)  # this phrase's own noise only: the profile is kept
+            audio = clean_audio.normalize(audio, self._spans(audio))
+            with self._lock:
+                segments, _ = self._model.transcribe(
+                    audio, language="en", beam_size=1, without_timestamps=True,
+                    condition_on_previous_text=False, vad_filter=False)
+                said = letters("".join(s.text for s in segments))
+        except Exception:  # noqa: BLE001 - not confirmed is the safe answer
+            logger.warning("Could not check a phrase with Whisper", exc_info=True)
+            return None
+        if not said:
+            return None
+
+        def alike(candidate: str) -> float:
+            return SequenceMatcher(None, said, letters(candidate)).ratio()
+        best = max(dict.fromkeys(phrases), key=alike)
+        return best if alike(best) >= max(at_least, WAKE_MATCH) else None
+
     def has_speech(self, pcm: bytes) -> bool:
         """True if a voice is in this audio (a command), not only noise. Needs no Whisper model."""
         if not pcm:
@@ -218,13 +270,18 @@ class WhisperDictation:
         """Forgets how loud the user speaks (new room, microphone or user); it is learned again."""
         with self._lock:
             self.speaker.reset()
+            self.noise.reset()
 
     def _read(self, audio) -> tuple[str, float]:
         audio = clean_audio.high_pass(audio)  # fan and air-conditioner rumble out, speech untouched
+        if self.denoise_on:  # most of the steady room noise out, before voice activity is judged
+            audio = clean_audio.denoise(audio, self.noise)
         speech, loudest = self.speaker.select(audio, self._spans(audio))
         if speech is None:  # noise, or only a voice far quieter than the user's: nothing typed
             logger.info("Phrase not read: %s", self.speaker.dropped)  # levels only, never words
             return "", 0.0
+        if self.agc_on:  # the speech at one level, soft or loud speaker alike
+            speech = clean_audio.normalize(speech, [(0, len(speech))])
         language = None if self.language == "auto" else self.language
         segments, info = self._run(speech, language)
         if self.language == "auto" and info.language not in ("en", "tl"):
