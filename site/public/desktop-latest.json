@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
   "download_url": "https://github.com/knoxvillesuazolatribe-bit/Iris-Click/releases/download/v1.0.0/IrisClick-Desktop-Setup.exe",
-  "notes": "More accurate dictation: dictated words are now read by Whisper on your own computer, so English and Taglish are typed as spoken (the speech model, about 460 MB, downloads once the first time you dictate). Plus keypress navigation (\"Tab\", \"Escape\", \"Switch window\"), voice commands and dictation, Tagalog phrases, soft chimes, Read it back and Scratch that; SOS also alerts IrisClick administrators.",
-  "sha256": "6d4fc7bf5f5904343a50c116a024f5f9434aede3afe57225c58e7d37d7ceacb4"
+  "notes": "Clearer voice in noisy rooms: gentle noise cleanup before Whisper reads your words, and Whisper double-checks wake phrases and careful commands so a fan or AC no longer turns \"Voice command on\" into \"off\". Plus accurate dictation with Whisper on your own computer, keypress navigation (\"Tab\", \"Escape\", \"Switch window\"), Tagalog phrases, soft chimes, Read it back and Scratch that; SOS also alerts IrisClick administrators.",
+  "sha256": "11d2767d0fe20b6c802753e48a5178206028d2acfa5ddd108da0513f795a55b7"
 }
