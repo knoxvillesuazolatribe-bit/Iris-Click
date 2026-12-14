@@ -1,6 +1,6 @@
 {
   "version": "1.0.0",
   "download_url": "https://github.com/knoxvillesuazolatribe-bit/Iris-Click/releases/download/v1.0.0/IrisClick-Desktop-Setup.exe",
-  "notes": "Clearer voice in noisy rooms: gentle noise cleanup before Whisper reads your words, and Whisper double-checks wake phrases and careful commands so a fan or AC no longer turns \"Voice command on\" into \"off\". Plus accurate dictation with Whisper on your own computer, keypress navigation (\"Tab\", \"Escape\", \"Switch window\"), Tagalog phrases, soft chimes, Read it back and Scratch that; SOS also alerts IrisClick administrators.",
-  "sha256": "11d2767d0fe20b6c802753e48a5178206028d2acfa5ddd108da0513f795a55b7"
+  "notes": "Faster, steadier voice: each phrase is read once by Whisper with a length limit, so background noise can no longer hold up your next command, and the bar shows \"Listening…\" while you speak. \"Read it back\" now works after Dictate is off. Plus clearer voice in noisy rooms, accurate Whisper dictation on your own computer, keypress navigation (\"Tab\", \"Escape\", \"Switch window\"), Tagalog phrases, soft chimes and Scratch that; SOS also alerts IrisClick administrators.",
+  "sha256": "155f8a9f80a2158b294d2c990be2b2fdc7c0b19580b8eb88d040d6cbf9933128"
 }
