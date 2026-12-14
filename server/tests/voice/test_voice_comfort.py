@@ -1,4 +1,4 @@
-"""PWD comfort (2 Dec): soft chimes, "Read it back" (never typed again), "Scratch that", a patient
+"""PWD comfort (2 Dec): soft chimes, "Read it back" (only with Dictate off; never typed), "Scratch that", a patient
 pause for slow speech, spoken fillers, the Settings route, and bar contrast for low vision."""
 
 import io
@@ -98,28 +98,26 @@ def test_while_a_chime_plays_the_microphone_is_ignored(voice, tmp_path):  # noqa
 # --- Read it back --------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("phrase", ["read it back", "basahin"])
-def test_read_it_back_reads_only_what_was_dictated(comfort, phrase):
+def test_read_it_back_is_skipped_while_dictating(comfort, phrase):
     controller, log = comfort
     active(controller, dictating=True)
     say(controller, "hello there how are you", 0.8)
-    wake(controller, phrase)                 # the small listener heard it
+    wake(controller, phrase)                 # the small listener heard it (or noise taken for it)
     later(controller, log, CLOSING_S + 0.1)  # no sentence came with it
-    assert log["read"] == ["hello there how are you"] and controller.state == "dictating"
+    assert log["read"] == [] and controller.state == "dictating"
+    assert typed(log).lower() == "hello there how are you"  # the phrase is never typed either
+    say(controller, phrase, commands=True)   # the command list heard it too: still nothing read
+    assert log["read"] == [] and controller.state == "dictating"
 
 
-def test_the_read_back_voice_is_never_typed_again(comfort):
+@pytest.mark.parametrize("phrase", ["read it back", "basahin"])
+def test_read_it_back_reads_what_was_dictated_once_dictate_is_off(comfort, phrase):
     controller, log = comfort
     active(controller, dictating=True)
-    say(controller, "see you at five", 0.8)
-    wake(controller, "read it back")
-    later(controller, log, CLOSING_S + 0.1)
-    log["speaking"] = True                   # IrisClick is reading it aloud: the mic hears it
-    controller._recognizer.on_heard(Heard("see you at five", 0.9, False))
-    controller._recognizer.on_heard(Heard("read it back", 0.95, True, wake=True))
-    controller.process_pending()
-    log["speaking"] = False
-    later(controller, log, CLOSING_S + 1)
-    assert typed(log).lower() == "see you at five" and log["read"] == ["see you at five"]
+    say(controller, "hello there how are you", 0.8)
+    say(controller, "dictate off", commands=True)
+    say(controller, phrase, commands=True)
+    assert log["read"] == ["hello there how are you"] and controller.state == "command"
 
 
 def test_read_it_back_after_sending_or_with_nothing_dictated(comfort):
@@ -135,12 +133,12 @@ def test_read_it_back_after_sending_or_with_nothing_dictated(comfort):
     assert log["read"] == ["on my way"]
 
 
-def test_one_breath_read_it_back_types_the_words_before_then_reads(comfort):
+def test_one_breath_read_it_back_types_the_words_before_and_reads_nothing(comfort):
     controller, log = comfort
     active(controller, dictating=True)
     wake(controller, "read it back")
     say(controller, "I am at home read it back", 0.7)
-    assert typed(log).lower() == "i am at home" and log["read"] == ["i am at home"]
+    assert typed(log).lower() == "i am at home" and log["read"] == []
 
 
 # --- Scratch that --------------------------------------------------------------------------------

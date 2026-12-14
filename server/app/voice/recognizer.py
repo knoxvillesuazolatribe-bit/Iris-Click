@@ -158,7 +158,7 @@ class Recognizer:
         self.patient = False  # "Patient" pacing: set before start(); a longer pause ends dictated speech
         self.free_listening = False  # the free-speech recogniser of command mode is running
         # Optional: called with the words heard so far while a sentence is still being spoken
-        # (SAPI hypotheses), for the live "Dictating: ..." preview. Never logged.
+        # (SAPI hypotheses), for the live "Listening…" badge (the words are not shown). Never logged.
         self.on_partial: Callable[[str], None] | None = None
 
     @property
