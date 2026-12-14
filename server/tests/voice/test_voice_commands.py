@@ -334,14 +334,15 @@ def test_voice_on_says_so(voice):
     assert log["feedback"][-1][0].startswith("\U0001F3A4 Voice commands on")
 
 
-def test_dictation_preview_shows_the_words_while_still_speaking(voice):
+def test_dictation_preview_says_listening_without_the_words(voice):
     controller, log, clock = voice
     controller.toggle()
     say(controller, "start typing")
     for words in ("hi", "hi I'm", "hi I'm Knox"):  # SAPI hypotheses, all in one tick
         controller._recognizer.on_partial(words)
     controller.process_pending()
-    assert log["badge"][-1] == ("\u270e Dictating: \u201chi I'm Knox\u2026\u201d", "typing")  # only the latest
+    assert log["badge"][-1] == ("\u270e Listening\u2026", "typing")  # Windows' guesses are not shown
+    assert not any("Knox" in text or "hi" in text for text, _ in log["badge"])  # no words, no count
     assert log["keys"] == []                                                # nothing typed yet
     clock["t"] += 1.0
     say(controller, "Hi I'm Knoxville")                                     # the final words

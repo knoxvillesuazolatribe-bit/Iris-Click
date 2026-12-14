@@ -43,3 +43,6 @@ server/app/storage/desktop_sync_state.json
 supabase/archive/
 # Voice commands: this PC's copy of the person's website shortcuts
 server/app/storage/voice_shortcuts.json
+# Voice chimes are generated on first use; desktop calibration window log (both local to each PC)
+server/app/storage/chimes/
+server/app/storage/desktop_calibration.log*

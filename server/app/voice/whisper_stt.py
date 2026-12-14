@@ -55,6 +55,17 @@ HALLUCINATIONS = frozenset({"thank you", "thanks for watching", "thank you for w
                             "subscribe", "please subscribe", "thank you very much"})
 NO_SPEECH_DROP = 0.6     # a segment more likely silence than speech...
 LOW_LOGPROB = -1.0       # ...and not confidently read is dropped
+# One reading per phrase, of a length that fits its audio. faster-whisper's default re-reads an
+# unclear phrase at five higher "temperatures", each up to 448 tokens: on noise or a mumble that
+# took 41-55 s (log, 11 Dec) and every phrase after it, wake phrases too, waited in line.
+TOKENS_PER_S, TOKENS_EXTRA, TOKENS_MAX = 12, 16, 220   # fast Tagalog: about 8 tokens a second;
+# the context prompt (up to 224 tokens) and the reading together must fit Whisper's 448
+PICK_TOKENS = 20         # a fixed phrase is at most a few words
+
+
+def token_budget(samples: int) -> int:
+    """The most tokens a phrase of this many samples can need (twice a fast speaker's)."""
+    return min(TOKENS_MAX, int(samples / SAMPLE_RATE * TOKENS_PER_S) + TOKENS_EXTRA)
 
 
 def engine_wanted() -> bool:
@@ -246,8 +257,8 @@ class WhisperDictation:
             audio = clean_audio.normalize(audio, self._spans(audio))
             with self._lock:
                 segments, _ = self._model.transcribe(
-                    audio, language="en", beam_size=1, without_timestamps=True,
-                    condition_on_previous_text=False, vad_filter=False)
+                    audio, language="en", beam_size=1, without_timestamps=True, temperature=0.0,
+                    max_new_tokens=PICK_TOKENS, condition_on_previous_text=False, vad_filter=False)
                 said = letters("".join(s.text for s in segments))
         except Exception:  # noqa: BLE001 - not confirmed is the safe answer
             logger.warning("Could not check a phrase with Whisper", exc_info=True)
@@ -295,8 +306,9 @@ class WhisperDictation:
     def _run(self, audio, language):
         # Voice activity already ran (clean_audio): only the speaker's speech reaches the model.
         segments, info = self._model.transcribe(
-            audio, language=language, beam_size=1, without_timestamps=True,
-            condition_on_previous_text=False, initial_prompt=CONTEXT_PROMPT, vad_filter=False)
+            audio, language=language, beam_size=1, without_timestamps=True, temperature=0.0,
+            max_new_tokens=token_budget(len(audio)), condition_on_previous_text=False,
+            initial_prompt=CONTEXT_PROMPT, vad_filter=False)
         return list(segments), info
 
 

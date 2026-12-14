@@ -65,6 +65,26 @@ def test_context_prompt_and_voice_detection_are_used():
     assert options["vad_filter"] is False and options["language"] == "en"
 
 
+def test_one_bounded_reading_per_phrase():
+    """No re-reading at higher temperatures and no endless text: 41-55 s on noise (11 Dec log)."""
+    model = FakeModel()
+    engine = ready(model)
+    engine.transcribe(ONE_SECOND)
+    options = model.calls[-1]
+    assert options["temperature"] == 0.0
+    assert options["max_new_tokens"] == whisper_stt.token_budget(16000) == 28
+    model.segments = [segment(" voice command on")]
+    engine.pick(ONE_SECOND, ("voice command on", "voice command off"))
+    assert model.calls[-1]["temperature"] == 0.0
+    assert model.calls[-1]["max_new_tokens"] == whisper_stt.PICK_TOKENS
+
+
+def test_token_budget_fits_whisper_with_the_prompt():
+    # Whisper's 448 tokens hold the context prompt (up to 224) and the reading.
+    assert whisper_stt.token_budget(30 * 16000) == whisper_stt.TOKENS_MAX <= 448 - 224
+    assert whisper_stt.token_budget(0) == whisper_stt.TOKENS_EXTRA
+
+
 def test_not_ready_or_odd_audio_means_windows_words():
     engine = WhisperDictation(loader=lambda *a, **k: FakeModel())
     assert engine.transcribe(ONE_SECOND) is None  # not loaded yet

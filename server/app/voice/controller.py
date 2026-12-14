@@ -50,7 +50,7 @@ CHECKING_MIC = "Checking the microphone: say “Testing one two three”"
 UNMUTE_FIRST = "Mic is muted: press Mic first"
 # The live dictation preview is refreshed at most this often (s), always with the latest words.
 PREVIEW_EVERY_S = 0.15
-PREVIEW_CHARS = 80
+LISTENING_PREVIEW = "✎ Listening…"  # shown while a dictated sentence is being spoken
 # With free speech listening, "not a command" waits this long (s) for it to hear a search or address,
 # and free speech this soon after a command is that same command heard twice.
 FREE_WAIT_S, SAME_SPEECH_S = 2.0, 2.5
@@ -540,11 +540,10 @@ class VoiceController:
             return
         self._last_preview = now
         self._last_speech = now  # speaking counts as activity: voice typing stays on
-        words = cmd.clean_dictation(text)
-        if len(words) > PREVIEW_CHARS:
-            words = "…" + words[-PREVIEW_CHARS:]
-        if words:
-            self._badge(f"✎ Dictating: “{words}…”", TYPING)
+        # Windows' mid-sentence guesses are not shown (they read as random words; Whisper types the
+        # real ones once the sentence ends): only that speech is being heard.
+        if cmd.clean_dictation(text):
+            self._badge(LISTENING_PREVIEW, TYPING)
 
     def handle(self, heard: Heard) -> cmd.Classified:
         if not (heard.text or "").strip() and not heard.from_commands and not self.typing:
@@ -687,7 +686,9 @@ class VoiceController:
             self._valid("Voice typing on. Click a text box, then speak", chime=CHIME_TYPING)
         elif action == cmd.READ_BACK:
             text = self._written()
-            if not text:
+            if self.typing:  # only with Dictate off: a false "basahin" would read every dictation aloud
+                logger.info("Read it back skipped: Dictate is on")
+            elif not text:
                 self._tell(f"✖ {NOTHING_TO_READ}", False, f"✕ {NOTHING_TO_READ}")
             elif self._read_aloud(text):
                 self._last_speech = self._clock()
