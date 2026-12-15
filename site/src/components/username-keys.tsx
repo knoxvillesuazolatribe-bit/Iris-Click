@@ -44,7 +44,7 @@ export function UsernameKeys({ value, onChange, onOk, okDisabled, disabled }: Us
         if (text) set(text.slice(0, -1))
       } else if (e.key === 'Enter') {
         if (!okDisabled) onOk()
-      } else return
+      } else if (e.key !== ' ') return  // a space is not typed, and must not press the focused key either
       e.preventDefault()  // Enter must not also press the focused button; Backspace must not go back
     }
     window.addEventListener('keydown', onKey)

@@ -1,5 +1,5 @@
 import { ArrowLeft, Check, Delete, LoaderCircle, MapPin, Space } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { appClient, errorMessage } from '@/api/app-client'
 import { GazeButton } from '@/components/gaze-button'
@@ -13,6 +13,8 @@ const LIMITS: Record<Field, number> = { address: 255, barangay: 100, city: 60 }
 const CITIES = ['Lapu-Lapu City', 'Mandaue City', 'Cebu City', 'Cordova'] as const
 const OTHER = 'Other'
 const ROWS = ['1234567890', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM-,.']
+// What a helper may type on a real keyboard: the on-screen keys plus # and / ("Blk 5/Lot 3", "#12").
+const TYPED = /^[A-Za-z0-9\-,.#/]$/
 
 /** Capitals at the start of each word ("123 Purok Mangga"), as addresses are written. */
 function typeAddress(text: string, key: string, max: number): string {
@@ -24,10 +26,20 @@ function typeAddress(text: string, key: string, max: number): string {
   return text + (newWord ? key : key.toLowerCase())
 }
 
+/** A real keyboard keeps the helper's capitals ("Unit 5B"); a small letter that starts a word
+ *  becomes a capital, as with the on-screen keys ("purok" -> "Purok"). */
+function typeChar(text: string, char: string, max: number): string {
+  if (text.length >= max) return text
+  const newWord = text === '' || /[\s,-]$/.test(text)
+  return text + (newWord && /^[a-z]$/.test(char) ? char.toUpperCase() : char)
+}
+
 /**
  * Add your address (file 07, build step 12): the person adds the address that an
  * Emergency SOS alert sends to their contacts, instead of asking the administrator.
- * Typed with large on-screen keys, including numbers for house and lot numbers.
+ * Typed with large on-screen keys, including numbers for house and lot numbers. A helper can
+ * also type on a real keyboard into the chosen box: letters (each word starts with a capital),
+ * digits, - , . # /, Space, Backspace, and Enter to save; any other key is ignored.
  */
 export function AddressPage() {
   const navigate = useNavigate()
@@ -40,6 +52,11 @@ export function AddressPage() {
   const press = (key: string) => {
     setError(null)
     setValues((v) => ({ ...v, [field]: typeAddress(v[field], key, LIMITS[field]) }))
+  }
+
+  const typeKey = (char: string) => {
+    setError(null)
+    setValues((v) => ({ ...v, [field]: typeChar(v[field], char, LIMITS[field]) }))
   }
 
   const save = async () => {
@@ -57,6 +74,22 @@ export function AddressPage() {
       setBusy(false)
     }
   }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (busy || e.ctrlKey || e.metaKey || e.altKey) return
+      const target = e.target as HTMLElement | null
+      if (target?.closest('input, textarea, [contenteditable="true"]')) return  // a real text box types itself
+      if (TYPED.test(e.key)) typeKey(e.key)
+      else if (e.key === ' ') press('SPACE')
+      else if (e.key === 'Backspace') press('BACKSPACE')
+      else if (e.key === 'Enter') { if (values.address.trim()) void save() }
+      else return
+      e.preventDefault()  // Space/Enter must not also press the focused button; Backspace must not go back
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
 
   const fieldButton = (name: Field, label: string) => (
     <button type="button" onClick={() => setField(name)} aria-pressed={field === name}
