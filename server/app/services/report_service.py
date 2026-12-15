@@ -18,6 +18,7 @@ from app.models.sos import SosContact, SosHistory
 from app.models.system_log import SystemLog
 from app.models.timestamps import as_utc
 from app.models.user import User
+from app.services import sos_service
 from app.services.local_time import day_start, to_local
 
 LOG_TABS = ("all", "calibration", "sos", "communication", "screenshot", "accounts")
@@ -180,6 +181,15 @@ def _communication(db, start, end, user_id, include_text):
             "Counts only. Message text is left out because it may be private.")
 
 
+_CHANNEL_TEXT = {"email": "Email", "sms": "SMS", sos_service.CHANNEL_ADMIN: "Admin account"}
+
+
+def _sos_contact(row, contact):
+    if row.channel == sos_service.CHANNEL_ADMIN:  # the alert inside the IrisClick admin account
+        return sos_service.ADMIN_ALERT_NAME
+    return contact or "(removed contact)"
+
+
 def _sos(db, start, end, user_id, _include_text):
     query = (select(SosHistory, User.full_name, SosContact.contact_name)
              .join(User, User.user_id == SosHistory.user_id)
@@ -189,8 +199,8 @@ def _sos(db, start, end, user_id, _include_text):
              .order_by(SosHistory.date_sent.desc(), SosHistory.sos_id))
     # Feature C: the alert's first line is added as a last column (existing columns keep
     # their positions); SOS text is never filtered or shortened anywhere else.
-    rows = [[local_text(s.date_sent), name, contact or "(removed contact)",
-             "Email" if s.channel == "email" else "SMS", s.recipient or "",
+    rows = [[local_text(s.date_sent), name, _sos_contact(s, contact), _CHANNEL_TEXT.get(s.channel or "", "SMS"),
+             s.recipient or "",
              s.status.capitalize(), s.error_detail or "", s.location_text or "No address on file",
              (s.message_sent or "").splitlines()[0] if s.message_sent else ""]
             for s, name, contact in db.execute(query).all()]

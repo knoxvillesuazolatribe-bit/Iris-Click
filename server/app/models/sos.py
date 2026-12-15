@@ -59,3 +59,7 @@ class SosHistory(Base):
     error_detail: Mapped[str | None] = mapped_column(Text)
     date_sent: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now,
                                                 index=True)
+    # The administrators' alert (channel "admin"): when and by whom "I'm handling it" was pressed.
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    handled_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.user_id", ondelete="SET NULL", name="fk_sos_history_handled_by_users"))

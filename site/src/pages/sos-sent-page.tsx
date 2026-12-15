@@ -9,6 +9,8 @@ import { sosService } from '@/services/sos-service'
 import type { AlertStatus, SosActivation } from '@/validators/sos-validator'
 
 const POLL_MS = 1000
+// While no administrator has seen the SOS yet, check now and then so "Seen by ..." appears.
+const ADMIN_POLL_MS = 5000
 const TIME_FORMAT = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
 
 function headline(a: SosActivation): { text: string; tone: 'ok' | 'bad' | 'busy' } {
@@ -47,7 +49,9 @@ export function SosSentPage() {
           if (!current) return
           setActivation(next)
           setError(null)
+          const adminWaiting = next.alerts.some((a) => a.channel === 'admin' && a.detail?.startsWith('Waiting'))
           if (next.pending > 0) timer = window.setTimeout(() => void refresh(), POLL_MS)
+          else if (adminWaiting) timer = window.setTimeout(() => void refresh(), ADMIN_POLL_MS)
         })
         .catch((err) => {
           if (!current) return
@@ -135,7 +139,7 @@ export function SosSentPage() {
                   {alert.relationship && <span className="text-muted-foreground font-normal"> ({alert.relationship})</span>}
                 </p>
                 <p className="text-muted-foreground text-lg break-words">
-                  {alert.channel === 'email' ? 'Email' : 'SMS'} · {alert.recipient}
+                  {alert.channel === 'admin' ? 'Admin account' : `${alert.channel === 'email' ? 'Email' : 'SMS'} · ${alert.recipient}`}
                 </p>
                 {alert.detail && <p className="mt-1 text-lg break-words">{alert.detail}</p>}
               </div>

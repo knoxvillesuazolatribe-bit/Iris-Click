@@ -131,6 +131,16 @@ def test_sos_report_rows(admin, data):
                                                   ("(removed contact)", "SMS", "Failed")]
 
 
+def test_sos_report_names_the_admin_account_alert(admin, data, test_database):
+    with test_database() as session:
+        session.add(SosHistory(user_id=data["ana"], activation_id="a2", channel="admin",
+                               recipient="IrisClick admin account", message_sent="SOS", status="sent"))
+        session.commit()
+    rows = admin.get("/api/admin/reports/sos").json()["rows"]
+    assert ("IrisClick administrators", "Admin account", "IrisClick admin account", "Sent") in \
+        [(r[2], r[3], r[4], r[5]) for r in rows]
+
+
 def test_unknown_report_and_too_long_range(admin):
     assert admin.get("/api/admin/reports/secrets").status_code == 404
     long_ago = (TODAY - timedelta(days=400)).isoformat()

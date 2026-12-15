@@ -34,8 +34,8 @@ export type SosContactForm = z.infer<typeof sosContactFormSchema>
 
 export const sosOverviewSchema = z.object({
   contacts: z.array(sosContactSchema),
-  // IrisClick administrators: always alerted by email as well
-  admins: z.array(z.object({ name: z.string(), email: z.string() })).default([]),
+  // IrisClick administrators: always alerted too, inside the IrisClick admin account
+  admins: z.array(z.object({ name: z.string(), email: z.string().nullish() })).default([]),
   location_text: z.string().nullable(),
   email_configured: z.boolean(),
   sms_configured: z.boolean(),
@@ -45,7 +45,7 @@ export type SosOverview = z.infer<typeof sosOverviewSchema>
 export const alertStatusSchema = z.object({
   contact_name: z.string(),
   relationship: z.string().nullable(),
-  channel: z.enum(['email', 'sms']),
+  channel: z.enum(['email', 'sms', 'admin']),
   recipient: z.string().nullable(),
   status: z.enum(['pending', 'sent', 'failed', 'cancelled']),
   detail: z.string().nullable(),

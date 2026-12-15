@@ -47,12 +47,12 @@ class SosContactRead(BaseModel):
 
 class SosAdminRead(BaseModel):
     name: str
-    email: str
+    email: str | None = None  # no longer used: admins are alerted in the admin account
 
 
 class SosOverviewRead(BaseModel):
     contacts: list[SosContactRead]
-    admins: list[SosAdminRead] = []  # IrisClick administrators, always alerted by email
+    admins: list[SosAdminRead] = []  # IrisClick administrators, alerted in the admin account
     location_text: str | None
     email_configured: bool
     sms_configured: bool
@@ -67,7 +67,7 @@ class AlertStatusRead(BaseModel):
 
     contact_name: str
     relationship: str | None
-    channel: Literal["email", "sms"]
+    channel: Literal["email", "sms", "admin"]
     recipient: str | None
     status: Literal["pending", "sent", "failed", "cancelled"]
     detail: str | None
