@@ -7,7 +7,7 @@ them sent or failed after a real delivery attempt.
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.accounts import mobiles
@@ -31,6 +31,13 @@ STALE_PENDING = timedelta(minutes=5)
 STOPPED_BY_RESTART = "Not sent: retrying stopped because the IrisClick server restarted."
 NO_CONTACTS = "No emergency contacts yet. Ask a caregiver to add them first."
 ADMIN_RELATIONSHIP = "IrisClick administrator"
+# The administrators are alerted inside the IrisClick admin account (not by email): one row per SOS.
+CHANNEL_ADMIN = "admin"
+ADMIN_ALERT_NAME = "IrisClick administrators"
+ADMIN_RECIPIENT = "IrisClick admin account"
+ADMIN_WAITING = "Waiting for an administrator to see it."
+# Admin pages show an alert nobody has handled for this long; older ones stay in the SOS report.
+ADMIN_ALERT_WINDOW = timedelta(days=7)
 
 
 class SosError(Exception):
@@ -42,14 +49,11 @@ class SosError(Exception):
 
 # --- Administrators ----------------------------------------------------------
 
-def admins_to_alert(db: Session, user: User, contacts: list[SosContact] | None = None) -> list[User]:
-    """Every active admin is alerted by email too, except one already a contact (same email) and
-    the person themself. Admins have no phone number on file, so it is always an email."""
-    contacts = list_contacts(db, user) if contacts is None else contacts
-    taken = {(c.email_address or "").strip().lower() for c in contacts}
-    admins = db.scalars(select(User).where(User.role == ROLE_ADMIN, User.status == STATUS_ACTIVE,
-                                           User.email.is_not(None)).order_by(User.full_name))
-    return [a for a in admins if a.user_id != user.user_id and a.email.strip().lower() not in taken]
+def admins_to_alert(db: Session, user: User) -> list[User]:
+    """Every active administrator sees the SOS in the IrisClick admin account (not by email)."""
+    admins = db.scalars(select(User).where(User.role == ROLE_ADMIN, User.status == STATUS_ACTIVE)
+                        .order_by(User.full_name))
+    return [a for a in admins if a.user_id != user.user_id]
 
 
 # --- Contacts ----------------------------------------------------------------
@@ -149,7 +153,7 @@ def build_message(user: User, location: str | None, when: datetime, app_name: st
 def overview(db: Session, user: User) -> dict:
     contacts = list_contacts(db, user)
     return {"contacts": contacts, "location_text": location_text(user),
-            "admins": [{"name": a.full_name, "email": a.email} for a in admins_to_alert(db, user, contacts)],
+            "admins": [{"name": a.full_name} for a in admins_to_alert(db, user)],
             "email_configured": EmailSender(get_settings()).configured(),
             "sms_configured": AccountsSms().configured()}
 
@@ -166,17 +170,20 @@ def activate(db: Session, user: User, activation_id: str) -> str:
         if not _belongs_to(db, user, activation_id):
             raise SosError(409, "Please press SOS again.")
         return activation_id
-    # A recent SOS that is sending or sent wins; one that fully failed may be retried.
+    # A recent SOS that is sending or sent wins; one that fully failed may be retried. The admin
+    # account's alert is always there at once, so with contacts it does not block that retry.
     since = utc_now() - DUPLICATE_WINDOW
-    recent = db.scalar(select(SosHistory.activation_id)
-                       .where(SosHistory.user_id == user.user_id, SosHistory.date_sent >= since,
-                              SosHistory.status.in_((SOS_PENDING, SOS_SENT)))
-                       .order_by(SosHistory.date_sent.desc()).limit(1))
+    contacts = list_contacts(db, user)
+    query = (select(SosHistory.activation_id)
+             .where(SosHistory.user_id == user.user_id, SosHistory.date_sent >= since,
+                    SosHistory.status.in_((SOS_PENDING, SOS_SENT))))
+    if contacts:
+        query = query.where(or_(SosHistory.channel.is_(None), SosHistory.channel != CHANNEL_ADMIN))
+    recent = db.scalar(query.order_by(SosHistory.date_sent.desc()).limit(1))
     if recent is not None:
         return recent
 
-    contacts = list_contacts(db, user)
-    admins = admins_to_alert(db, user, contacts)
+    admins = admins_to_alert(db, user)
     if not contacts and not admins:
         raise SosError(409, NO_CONTACTS)
     now = utc_now()
@@ -193,17 +200,18 @@ def activate(db: Session, user: User, activation_id: str) -> str:
                 recipient=contact.email_address if channel == CHANNEL_EMAIL else contact.contact_number,
                 message_sent=message if channel == CHANNEL_EMAIL else sms_message,
                 location_text=location, status=SOS_PENDING, date_sent=now))
-    for admin in admins:  # the administrators are always told too (by email)
+    if admins:  # one alert in the admin account, shown to every administrator: there at once
         rows.append(SosHistory(
-            user_id=user.user_id, contact_id=None, activation_id=activation_id, channel=CHANNEL_EMAIL,
-            recipient=admin.email, message_sent=message, location_text=location, status=SOS_PENDING,
+            user_id=user.user_id, contact_id=None, activation_id=activation_id, channel=CHANNEL_ADMIN,
+            recipient=ADMIN_RECIPIENT, message_sent=message, location_text=location, status=SOS_SENT,
             date_sent=now))
     db.add_all(rows)
     db.flush()
-    row_ids = [r.sos_id for r in rows]
+    row_ids = [r.sos_id for r in rows if r.channel != CHANNEL_ADMIN]  # only texts and emails are sent
     log_activity("sos_activated",
-                 f"{user.full_name} activated SOS: alerting {len(contacts)} contact(s) and {len(admins)} admin(s), "
-                 f"{len(rows)} alert(s)",
+                 f"{user.full_name} activated SOS: alerting {len(contacts)} contact(s) and the admin account, "
+                 f"{len(rows)} alert(s)" if admins else
+                 f"{user.full_name} activated SOS: alerting {len(contacts)} contact(s), {len(rows)} alert(s)",
                  user.user_id, session=db)
     db.commit()
     dispatcher.submit(activation_id, row_ids, user.user_id, user.full_name)
@@ -258,10 +266,16 @@ def activation_view(db: Session, user: User, activation_id: str) -> dict:
         db.commit()
 
     contacts = {c.contact_id: c for c in list_contacts(db, user)}
+    # Older SOS rows emailed each administrator: still named by their address.
     admin_names = {(a.email or "").lower(): a.full_name for a in db.scalars(
         select(User).where(User.role == ROLE_ADMIN, User.email.is_not(None)))}
     alerts = []
     for row in rows:
+        if row.channel == CHANNEL_ADMIN:
+            alerts.append(AlertStatus(
+                contact_name=ADMIN_ALERT_NAME, relationship=None, channel=CHANNEL_ADMIN,
+                recipient=ADMIN_RECIPIENT, status=row.status, detail=_handled_text(db, row)))
+            continue
         contact = contacts.get(row.contact_id)
         admin = admin_names.get((row.recipient or "").lower()) if row.contact_id is None else None
         alerts.append(AlertStatus(
@@ -290,3 +304,51 @@ def cancel(db: Session, user: User) -> None:
     log_activity("sos_cancelled", f"{user.full_name} cancelled SOS before it was sent",
                  user.user_id, session=db)
     db.commit()
+
+
+# --- The administrators' alert -------------------------------------------------
+
+def _handled_text(db: Session, row: SosHistory) -> str:
+    if row.handled_at is None:
+        return ADMIN_WAITING
+    admin = db.get(User, row.handled_by) if row.handled_by else None
+    when = to_local(as_utc(row.handled_at)).strftime("%I:%M %p").lstrip("0")
+    return f"Seen by {admin.full_name if admin else 'an administrator'} at {when}. They are handling it."
+
+
+def open_admin_alerts(db: Session) -> list[dict]:
+    """SOS alerts no administrator has handled yet (newest first), for every admin page."""
+    since = utc_now() - ADMIN_ALERT_WINDOW
+    rows = db.scalars(select(SosHistory)
+                      .where(SosHistory.channel == CHANNEL_ADMIN, SosHistory.handled_at.is_(None),
+                             SosHistory.date_sent >= since)
+                      .order_by(SosHistory.date_sent.desc())
+                      .execution_options(populate_existing=True))
+    alerts = []
+    for row in rows:
+        person = db.get(User, row.user_id)
+        alerts.append({
+            "activation_id": row.activation_id,
+            "user_id": row.user_id,
+            "user_name": person.full_name if person else "A removed user",
+            "location_text": row.location_text,
+            "activated_at": as_utc(row.date_sent),
+        })
+    return alerts
+
+
+def handle_admin_alert(db: Session, activation_id: str, admin: User) -> dict:
+    """An administrator pressed "I'm handling it": the alert clears for every admin and the
+    person's SOS screen says who saw it. Pressing it again changes nothing."""
+    row = db.scalar(select(SosHistory).where(SosHistory.activation_id == activation_id,
+                                             SosHistory.channel == CHANNEL_ADMIN).limit(1))
+    if row is None:
+        raise SosError(404, "That SOS alert was not found.")
+    if row.handled_at is None:
+        row.handled_at, row.handled_by = utc_now(), admin.user_id
+        person = db.get(User, row.user_id)
+        log_activity("sos_handled",
+                     f"{admin.full_name} is handling the SOS of {person.full_name if person else 'a removed user'}",
+                     admin.user_id, session=db)
+        db.commit()
+    return {"activation_id": activation_id, "detail": _handled_text(db, row)}

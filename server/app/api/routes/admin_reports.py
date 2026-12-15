@@ -1,7 +1,7 @@
 """Admin dashboard, logs and reports (Phase 8)."""
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
@@ -14,11 +14,41 @@ from app.schemas.admin import DashboardRead
 from app.services import (admin_service, report_pdf, report_service, report_summary,
                           system_settings_service)
 from app.services.local_time import today_local
+from app.services import sos_service
 from app.services.report_service import LOGS_PER_PAGE, ReportError
 from app.services.system_log_service import log_activity
 
 router = APIRouter(prefix="/admin", tags=["admin"], route_class=DatabaseSafeRoute)
 DEFAULT_REPORT_DAYS = 30
+
+
+class SosAlertItem(BaseModel):
+    activation_id: str
+    user_id: int
+    user_name: str
+    location_text: str | None
+    activated_at: datetime
+
+
+class SosHandledRead(BaseModel):
+    activation_id: str
+    detail: str
+
+
+@router.get("/sos/alerts", response_model=list[SosAlertItem])
+def sos_alerts(db: Session = Depends(get_db), _admin: User = Depends(require_admin)):
+    """Emergency SOS alerts no administrator has handled yet; every admin page checks often."""
+    return sos_service.open_admin_alerts(db)
+
+
+@router.post("/sos/alerts/{activation_id}/handled", response_model=SosHandledRead)
+def sos_alert_handled(activation_id: str, db: Session = Depends(get_db),
+                      admin: User = Depends(require_admin)):
+    """"I'm handling it": clears the alert for every admin and tells the person on their SOS screen."""
+    try:
+        return sos_service.handle_admin_alert(db, activation_id, admin)
+    except sos_service.SosError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 class LogItem(BaseModel):

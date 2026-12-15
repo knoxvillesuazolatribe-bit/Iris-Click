@@ -64,7 +64,7 @@ export function SosPage() {
     load.overview
   const hasContacts = contacts.length > 0
   const canAlert = hasContacts || admins.length > 0 // the administrators are alerted too
-  const emailContacts = contacts.filter((c) => c.email_address).length + admins.length
+  const emailContacts = contacts.filter((c) => c.email_address).length
 
   return (
     <main className="bg-background text-foreground mx-auto flex min-h-svh max-w-5xl flex-col gap-8 p-6">
@@ -83,11 +83,11 @@ export function SosPage() {
             <Alert role="status">
               <AlertTitle className="text-xl">No personal contacts yet</AlertTitle>
               <AlertDescription className="text-lg">
-                SOS will alert only the IrisClick administrator. Ask a caregiver to add family contacts.
+                SOS will alert only the IrisClick administrators, in their admin account. Ask a caregiver to add family contacts.
               </AlertDescription>
             </Alert>
           )}
-          {!emailReady && (
+          {!emailReady && emailContacts > 0 && (
             <Alert variant="destructive" role="alert">
               <AlertTitle className="text-xl">Email is not set up on this computer</AlertTitle>
               <AlertDescription className="text-lg">
@@ -95,7 +95,7 @@ export function SosPage() {
               </AlertDescription>
             </Alert>
           )}
-          {emailContacts === 0 && !smsReady && (
+          {hasContacts && emailContacts === 0 && !smsReady && (
             <Alert variant="destructive" role="alert">
               <AlertTitle className="text-xl">None of your contacts has an email</AlertTitle>
               <AlertDescription className="text-lg">
@@ -117,12 +117,12 @@ export function SosPage() {
         </h2>
         {canAlert ? (
           <ul className="space-y-2 text-xl">
-            {admins.map((a) => (
-              <li key={`admin-${a.email}`}>
-                <span className="font-semibold">{a.name}</span>
-                <span className="text-muted-foreground"> (IrisClick administrator) · {a.email}</span>
+            {admins.length > 0 && (
+              <li>
+                <span className="font-semibold">IrisClick administrators</span>
+                <span className="text-muted-foreground"> · Alert in the admin account</span>
               </li>
-            ))}
+            )}
             {contacts.map((c) => (
               <li key={c.contact_id}>
                 <span className="font-semibold">{c.contact_name}</span>
